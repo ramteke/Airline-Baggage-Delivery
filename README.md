@@ -103,7 +103,7 @@ sequenceDiagram
     App-->>UI: Availability, reason, timing
 
     alt Route unavailable
-        UI-->>Traveler: Show reason; booking stays disabled
+        UI-->>Traveler: Show reason and keep booking disabled
     else Route available
         Traveler->>UI: Continue to quote
         UI->>App: POST /api/quote
