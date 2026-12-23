@@ -250,5 +250,3 @@ npm start
 ```
 
 Open [http://127.0.0.1:1455/](http://127.0.0.1:1455/). In VS Code, run **Run GateCarry Airport Baggage Delivery**. Press **Ctrl+C** in the terminal to stop the server.
-#   A i r l i n e - B a g g a g e - D e l i v e r y  
- 
