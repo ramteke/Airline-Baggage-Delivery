@@ -1,0 +1,40 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,500;0,600;1,500&display=swap');
+:root{--ink:#1c302d;--muted:#77847d;--line:#e5eae5;--paper:#fff;--canvas:#f4f7f2;--lime:#d9ec69;--deep:#22483f;--forest:#376d5b;--orange:#c98636;--red:#bf6254;--shadow:0 14px 38px rgba(34,58,48,.055)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--ink);font-family:'DM Sans',sans-serif;font-size:14px}
+.topbar{min-height:86px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:20px;padding:12px max(calc((100vw - 1120px)/2),24px)}
+.header-brand{display:flex;align-items:center;gap:22px;min-width:0}
+.brand{display:flex;align-items:center;gap:11px;text-decoration:none;color:var(--ink);font-size:15px;font-weight:700;letter-spacing:-.4px}
+.brand small{display:block;color:#93a098;font-size:8px;letter-spacing:1.45px;margin-top:3px}
+.brand-mark{display:grid;place-items:center;width:34px;height:34px;border-radius:11px;background:var(--lime);font-size:11px;font-weight:700;letter-spacing:-.5px}
+.header-message{min-width:0}
+.header-route{margin:0 0 4px;color:#87968d;font-size:8px;letter-spacing:1.25px;font-weight:700}
+.header-flow{display:flex;align-items:center;gap:8px;margin:0;color:#52665a;font-size:12px;font-weight:500}
+.header-flow strong{color:#24483d;font-weight:700}
+.header-flow span{color:#a1afa0;font-size:13px}
+.header-description{margin:3px 0 0;color:#849087;font-size:9px;line-height:1.35}
+.header-japan{display:flex;align-items:center;gap:8px;padding:8px 11px;border:1px solid #e0e9db;border-radius:999px;color:#6f8a71;white-space:nowrap}
+.header-japan small{color:#829580;font-size:7px;letter-spacing:1px}
+.header-japan strong{font-size:11px;letter-spacing:.5px}
+.shell{max-width:940px;margin:0 auto;padding:24px 24px 28px}
+.eyebrow{margin:0 0 8px;color:#87968d;font-size:9px;letter-spacing:1.55px;font-weight:700}
+label{display:flex;flex-direction:column;gap:6px;margin-top:12px;color:#5f7066;font-size:10px;font-weight:600}
+input,select{width:100%;height:39px;border:1px solid #e1e7e1;border-radius:7px;background:#fff;padding:0 10px;color:var(--ink);font:11px 'DM Sans',sans-serif;outline:none}
+input:focus,select:focus{border-color:#8aa990;box-shadow:0 0 0 3px #eaf2e8}
+.field-row{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+small{font-size:8px;color:#9aa59e;font-weight:400}
+.button{height:36px;padding:0 13px;border:1px solid #e0e6df;border-radius:7px;background:#fff;color:#2a4037;font:600 10px 'DM Sans',sans-serif;cursor:pointer;transition:.15s}
+.button:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 5px 12px #20362a12}
+.button:disabled{opacity:.6;cursor:wait}
+.button.primary{height:42px;padding:0 16px;background:var(--deep);border-color:var(--deep);color:#fff}
+.button.primary span{margin-left:9px;font-size:16px}
+.button.full{width:100%;margin-top:16px}
+.form-note{margin:9px 0 0;text-align:center;color:#98a39c;font-size:9px;line-height:1.5}
+.reason-tag{display:inline-block;padding:6px 8px;border-radius:99px;background:#eff3eb;color:#5b765b;font-size:8px;font-weight:700;white-space:nowrap}
+.reason-tag.warn{background:#fbf1e0;color:#9b6a26}
+.success-banner,.error-banner{padding:12px 14px;margin:11px 0 0;border-radius:8px;font-size:10px;line-height:1.6}
+.success-banner{background:#edf5e9;color:#426c49}
+.error-banner{background:#fbf0e0;color:#8b642d}
+.hidden{display:none!important}
+@media(max-width:720px){.topbar{align-items:flex-start;gap:10px}.header-brand{align-items:flex-start;flex-direction:column;gap:8px}.header-japan{padding:6px 8px}.header-description{max-width:460px}}
+@media(max-width:540px){.shell{padding:18px 15px 25px}.topbar{padding:12px 15px;gap:8px}.brand{gap:8px;font-size:13px}.brand-mark{width:30px;height:30px}.header-flow{gap:5px;flex-wrap:wrap;font-size:10px}.header-description{font-size:8px}.header-japan{gap:5px;padding:5px 7px}.header-japan small{display:none}.header-japan strong{font-size:9px}.field-row{grid-template-columns:1fr}}

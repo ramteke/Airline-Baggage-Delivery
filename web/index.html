@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GateCarry · Baggage Delivery</title>
+  <link rel="stylesheet" href="/web/styles.css" />
+  <link rel="stylesheet" href="/web/core-flow.css" />
+  <link rel="stylesheet" href="/web/request-trace.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="header-brand">
+      <a class="brand" href="/"><span class="brand-mark">GC</span><span>GateCarry<small> AIRPORT BAGGAGE DELIVERY</small></span></a>
+      <div class="header-message">
+        <p class="header-route">HOTEL → AIRPORT · SAME DAY</p>
+        <p class="header-flow"><strong>Check availability</strong><span>→</span>Book<span>→</span>Confirm completion</p>
+        <p class="header-description">Check the route, book if delivery is available, then confirm after the baggage reaches the airport.</p>
+      </div>
+    </div>
+    <div class="header-japan"><small>JAPAN</small><strong>手ぶら旅行</strong></div>
+  </header>
+  <main class="shell">
+    <nav class="flow-steps" aria-label="Delivery steps">
+      <a href="#step-check"><span>01</span><b>Check availability</b></a>
+      <a href="#step-book"><span>02</span><b>Book delivery</b></a>
+      <a href="#step-complete"><span>03</span><b>Confirm handling</b></a>
+    </nav>
+
+    <section class="core-step" id="step-check">
+      <div class="core-step-head"><span class="core-step-number">01</span><div><p class="eyebrow">CHECK AVAILABILITY</p><h2>Enter the trip details</h2></div><span id="check-state" class="step-state">Ready</span></div>
+      <form id="trip-form" class="trip-form">
+        <div class="trip-fields">
+          <label>Hotel<select id="hotelName" required></select></label>
+          <label>Airport<select id="airportCode" required></select></label>
+          <label>Terminal<select id="terminal" required></select></label>
+          <label>Pickup date<input id="pickupDate" type="date" required /></label>
+          <label>Flight departure<input id="flightTime" type="time" required /></label>
+          <label>Preferred pickup time <small>optional</small><input id="pickupTime" type="time" /></label>
+          <label>Need bags at airport by <small>optional arrival deadline</small><input id="arrivalDeadlineTime" type="time" /></label>
+          <label>Number of bags<input id="bagCount" type="number" min="1" max="5" value="2" required /></label>
+          <label>Total baggage weight<input id="weight" type="number" min="1" max="50" value="36" required /><small>kg · maximum 50 kg</small></label>
+        </div>
+        <div class="trip-actions">
+          <button type="button" id="open-trip-prompt" class="button describe-trip-button">Describe the trip instead</button>
+          <button id="check-button" class="button primary" type="submit">Check availability <span>→</span></button>
+        </div>
+        <p class="form-note">This check does not create a booking.</p>
+      </form>
+    </section>
+
+    <section class="core-step is-locked" id="step-book" aria-labelledby="book-title">
+      <div class="core-step-head"><span class="core-step-number">02</span><div><p class="eyebrow">BOOK DELIVERY</p><h2 id="book-title">Review and book</h2></div><span id="book-state" class="step-state">Waiting for availability</span></div>
+      <div id="book-content" class="core-step-content"><p class="step-placeholder">A booking option appears here only after the route is confirmed available.</p></div>
+    </section>
+
+    <section class="core-step" id="step-complete" aria-labelledby="complete-title">
+      <div class="core-step-head"><span class="core-step-number">03</span><div><p class="eyebrow">CONFIRM COMPLETION</p><h2 id="complete-title">Confirm baggage handling is complete</h2></div><span id="complete-state" class="step-state">Waiting for a booking</span></div>
+      <p class="completion-instruction">After the baggage has reached the airport, select the matching booking and confirm completion.</p>
+      <div id="deliveries-list" class="deliveries-list"><div class="step-placeholder">Your booked deliveries will appear here.</div></div>
+      <p id="workflow-notice" class="workflow-notice" role="status" aria-live="polite"></p>
+    </section>
+
+  </main>
+  <button type="button" id="request-trace-toggle" class="request-trace-toggle" hidden>View request trace</button>
+  <dialog id="trip-prompt-dialog" class="request-trace-dialog trip-prompt-dialog" aria-labelledby="trip-prompt-title">
+    <div class="request-trace-head"><div><p class="eyebrow">TEXT REQUEST</p><h2 id="trip-prompt-title">Describe the baggage delivery</h2></div><button type="button" id="close-trip-prompt" class="button quiet">Close</button></div>
+    <p class="request-trace-summary">Include the hotel, airport/terminal, pickup date, flight time, number of bags, and total weight. If details are missing, add them in a follow-up; the previous details will be kept.</p>
+    <textarea id="trip-prompt-input" class="trip-prompt-input" rows="4" placeholder="Example: Send two 18 kg bags from Sakura Hotel to Haneda Terminal 3 tomorrow. My flight departs at 8 PM."></textarea>
+    <p id="trip-prompt-status" class="prompt-response" role="status" aria-live="polite"></p>
+    <div class="trip-prompt-actions"><button type="button" id="cancel-trip-prompt" class="button quiet">Cancel</button><button type="button" id="submit-trip-prompt" class="button primary">Check this request <span>→</span></button></div>
+  </dialog>
+  <dialog id="request-trace-dialog" class="request-trace-dialog" aria-labelledby="request-trace-title">
+    <div class="request-trace-head"><div><p class="eyebrow">LATEST REQUEST ONLY</p><h2 id="request-trace-title">Request trace</h2></div><button type="button" id="request-trace-close" class="button quiet">Close</button></div>
+    <p id="request-trace-summary" class="request-trace-summary"></p>
+    <div id="request-trace-sequence" class="request-trace-sequence"></div>
+  </dialog>
+  <script type="module" src="/web/app.js"></script>
+</body>
+</html>
