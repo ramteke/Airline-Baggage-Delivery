@@ -52,83 +52,31 @@ The text-request path uses a model only to extract explicit trip facts. If a pro
 | `list_booking_notifications` | Lists notifications, optionally filtered by booking. | Queries the SQL notification table by booking reference, or reads from the configured operations gateway. | Backend-only; no notification screen in the current UI. |
 | `get_operations_overview` | Summarizes route capacity and booking activity. | Reads routes, bookings, and notifications, calculates remaining/reserved capacity, and groups bookings by status. | Backend-only; no Operations screen in the current UI. |
 
-## Architecture
+## Architecture overview
+
+The map below is intentionally compact so the full request path is readable at normal page width.
 
 ```mermaid
-flowchart LR
-    Traveler --> Browser
+flowchart TB
+    Traveler[Traveler] --> UI["Browser UI<br/>Trip form or text prompt"]
+    UI --> API["Node.js and TypeScript API<br/>Validation and orchestration"]
+    API --> Workflow["Workflow agents<br/>Availability, booking, tracking"]
 
-    subgraph Client[Browser]
-        Browser[Three-step UI]
-        Form[Structured trip form]
-        Prompt[Text request popup]
-        Browser --> Form
-        Browser --> Prompt
-    end
+    API -. "Text prompt only" .-> RequestAgent["Request and Trip Agent"]
+    RequestAgent <--> Gateway["Model Gateway<br/>ChatGPT or Ollama"]
+    RequestAgent --> Workflow
 
-    subgraph App[GateCarry Node and TypeScript server]
-        API[HTTP API]
-        Validate[Zod validation]
-        RequestAgent[Request and Trip Agent]
-        ModelGateway[Model Gateway]
-        Model[Configured ChatGPT or Ollama model]
-        AvailabilityAgent[Availability Agent]
-        PolicyAgent[Policy RAG Agent]
-        BookingAgent[Booking Operations Agent]
-        TrackingAgent[Tracking and Customer Care Agent]
-        Form --> API
-        Prompt --> API
-        API --> Validate
-        Validate -->|Structured request| AvailabilityAgent
-        Validate -->|Text request only| RequestAgent
-        RequestAgent --> ModelGateway
-        ModelGateway --> Model
-        Model --> ModelGateway
-        ModelGateway --> RequestAgent
-        RequestAgent --> AvailabilityAgent
-        API -->|Quote and booking endpoints| BookingAgent
-        API -->|Completion status endpoint| TrackingAgent
-        API -->|Policy context for form| PolicyAgent
-        RequestAgent -->|Policy context for text| PolicyAgent
-        API --> Browser
-    end
+    Workflow --> MCP["MCP client and server"]
+    MCP --> Tools["Operation tools<br/>Availability, quote, booking, status"]
+    Tools --> SQLite[(SQLite)]
+    MCP --> PolicyTool["Policy search tool (RAG)"]
+    PolicyTool --> Policies["Markdown policy files"]
 
-    subgraph Transport[Local tool transport]
-        MCPClient[MCP client]
-        MCPServer[MCP server]
-        MCPClient -->|stdio JSON-RPC| MCPServer
-    end
-
-    subgraph Operations[Operational tools]
-        AvailabilityTool[Availability and capacity rules]
-        PolicyTool[Local policy search]
-        QuoteTool[Quote calculation]
-        BookingTool[Idempotent booking]
-        StatusTool[Booking status update]
-        MCPServer --> AvailabilityTool
-        MCPServer --> PolicyTool
-        MCPServer --> QuoteTool
-        MCPServer --> BookingTool
-        MCPServer --> StatusTool
-    end
-
-    AvailabilityAgent --> MCPClient
-    PolicyAgent --> MCPClient
-    BookingAgent --> MCPClient
-    TrackingAgent --> MCPClient
-
-    subgraph Data[Local data]
-        SQLite[(SQLite database)]
-        PolicyFiles[Markdown policy files]
-        AvailabilityTool --> SQLite
-        QuoteTool --> SQLite
-        BookingTool --> SQLite
-        StatusTool --> SQLite
-        PolicyTool --> PolicyFiles
-    end
+    Workflow --> API
+    API --> UI
 ```
 
-The structured form goes directly to deterministic availability rules and does not call a model. The text popup adds the Request and Trip Agent plus Model Gateway to extract trip facts; it then converges on the same availability rules. RAG retrieves policy context, but it does not decide availability. Quotes, bookings, and delivery completion are handled by application rules and MCP tools.
+The structured form bypasses the model. For text requests, the model only extracts trip facts; application rules and operation tools decide eligibility, pricing, booking, and completion. Policy search supplies context and does not make those decisions.
 
 ## Sequence diagram: baggage delivery request
 
