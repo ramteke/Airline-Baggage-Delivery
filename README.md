@@ -80,112 +80,58 @@ The structured form bypasses the model. For text requests, the model only extrac
 
 ## Sequence diagram: baggage delivery request
 
-The example below uses the structured form. The text-popup path first asks the request agent/model to extract fields, then converges on the same availability check.
+This sample uses the structured trip form. A plain-text request first uses the Request and Trip Agent plus the Model Gateway to extract trip facts, then joins the same availability workflow. The model does not decide eligibility or price.
 
 ```mermaid
 sequenceDiagram
     actor Traveler
     participant UI as Browser UI
-    participant API as HTTP API
-    participant Validator as Request validator
-    participant RequestAgent as Request Agent
-    participant ModelGateway as Model Gateway
-    participant Model as Language Model
-    participant AvailabilityAgent as Availability Agent
-    participant MCPClient as MCP Client
-    participant MCPServer as MCP Server
-    participant AvailabilityTool as Availability Tool
-    participant PolicyAgent as Policy RAG Agent
-    participant SearchTool as Policy Search Tool
-    participant BookingAgent as Booking Agent
-    participant QuoteTool as Quote Tool
-    participant BookingTool as Booking Tool
-    participant TrackingAgent as Tracking Agent
-    participant Store as SQLite Store
+    participant App as GateCarry API and agents
+    participant Tools as MCP tools
+    participant Data as Local data
 
-    Traveler->>UI: Enter trip fields or open text-request popup
-    alt Structured form
-        UI->>API: POST /api/availability
-        API->>Validator: Validate fields and limits
-        Validator-->>API: Valid request
-        API->>AvailabilityAgent: Check request
-    else Text request
-        UI->>API: POST /api/chat
-        API->>RequestAgent: Handle message and prior draft
-        RequestAgent->>ModelGateway: Extract explicit trip fields
-        ModelGateway->>Model: Structured extraction request
-        Model-->>ModelGateway: Extracted trip fields
-        ModelGateway-->>RequestAgent: Fields or local parsing fallback
-        RequestAgent->>AvailabilityAgent: Check completed request
-    end
-    AvailabilityAgent->>MCPClient: Check same-day availability
-    MCPClient->>MCPServer: Tool request over stdio JSON-RPC
-    MCPServer->>AvailabilityTool: Validate and evaluate route
-    AvailabilityTool->>Store: Read current booking capacity
-    AvailabilityTool-->>MCPClient: Availability result / reason code
-    MCPClient-->>AvailabilityAgent: Tool result
-    alt Structured form
-        AvailabilityAgent-->>API: Availability result
-        API->>PolicyAgent: Retrieve relevant policy passages
-    else Text request
-        AvailabilityAgent-->>RequestAgent: Availability result
-        RequestAgent->>PolicyAgent: Retrieve relevant policy passages
-    end
-    PolicyAgent->>MCPClient: Search baggage policies
-    MCPClient->>MCPServer: Tool request over stdio JSON-RPC
-    MCPServer->>SearchTool: Search local Markdown clauses
-    SearchTool-->>MCPClient: Matching policy passages
-    MCPClient-->>PolicyAgent: Retrieved passages
-    alt Structured form
-        PolicyAgent-->>API: Policy context, not the decision
-        API-->>UI: Availability result
-    else Text request
-        PolicyAgent-->>RequestAgent: Policy context, not the decision
-        RequestAgent-->>UI: Availability result
-    end
+    Traveler->>UI: Enter trip and flight details
+    UI->>App: POST /api/availability
+    App->>Tools: Check route, cutoff, capacity
+    Tools->>Data: Read route and current bookings
+    Data-->>Tools: Route and capacity data
+    Tools-->>App: Eligibility and reason
+    App->>Tools: Retrieve relevant policy clauses (RAG)
+    Tools->>Data: Search local Markdown policies
+    Data-->>Tools: Matching policy passages
+    Tools-->>App: Policy context, not a decision
+    App-->>UI: Availability, reason, timing
 
     alt Route unavailable
-        UI-->>Traveler: Show reason and keep booking unavailable
+        UI-->>Traveler: Show reason; booking stays disabled
     else Route available
-        UI-->>Traveler: Unlock quote review
-        Traveler->>UI: Review quote
-        UI->>API: POST /api/quote
-        API->>BookingAgent: Request quote
-        BookingAgent->>MCPClient: Request delivery quote
-        MCPClient->>MCPServer: Tool request over stdio JSON-RPC
-        MCPServer->>QuoteTool: Recheck eligibility and calculate price
-        QuoteTool->>Store: Save quote and expiry
-        QuoteTool-->>MCPClient: Quote and eligibility
-        MCPClient-->>BookingAgent: Quote result
-        BookingAgent-->>API: Quote result
-        API-->>UI: Quote for traveler review
+        Traveler->>UI: Continue to quote
+        UI->>App: POST /api/quote
+        App->>Tools: Recheck availability and calculate price
+        Tools->>Data: Save expiring quote
+        Data-->>Tools: Quote ID and expiry
+        Tools-->>App: Price and delivery estimates
+        App-->>UI: Show quote
+
         Traveler->>UI: Confirm booking
-        UI->>API: POST /api/bookings
-        API->>BookingAgent: Confirm quote
-        BookingAgent->>Store: Validate quote and issue one-time confirmation
-        Store-->>BookingAgent: Confirmation proof
-        BookingAgent->>MCPClient: Create booking with quote key and confirmation proof
-        MCPClient->>MCPServer: Tool request over stdio JSON-RPC
-        MCPServer->>BookingTool: Validate proof and recheck availability
-        BookingTool->>Store: Save booking with status BOOKED
-        BookingTool-->>MCPClient: Booking reference
-        MCPClient-->>BookingAgent: Booking result
-        BookingAgent-->>API: Booking result
-        API-->>UI: Booking reference and pickup instructions
-        UI-->>Traveler: Show completion step
-        Traveler->>UI: Confirm baggage handling is complete
-        UI->>API: PATCH booking status to DELIVERED
-        API->>TrackingAgent: Advance booking status
-        TrackingAgent->>MCPClient: Update baggage status
-        MCPClient->>MCPServer: Tool request over stdio JSON-RPC
-        MCPServer->>Store: Save DELIVERED status and confirmation note
-        Store-->>MCPServer: Updated booking
-        MCPServer-->>MCPClient: Status update result
-        MCPClient-->>TrackingAgent: Updated booking
-        TrackingAgent-->>API: Completion result
-        API-->>UI: Show handling complete
+        UI->>App: POST /api/bookings
+        App->>Tools: Create booking with idempotency key
+        Tools->>Data: Recheck and save BOOKED booking
+        Data-->>Tools: Booking reference
+        Tools-->>App: Booking result
+        App-->>UI: Reference and pickup instructions
+
+        Traveler->>UI: Confirm baggage reached airport
+        UI->>App: Confirm handling complete
+        App->>Tools: Change status to DELIVERED
+        Tools->>Data: Save status and confirmation history
+        Data-->>Tools: Updated booking
+        Tools-->>App: Completion result
+        App-->>UI: Show handling complete
     end
 ```
+
+The API and workflow agents coordinate each stage. MCP tools apply the operational rules and access local data; the model is only involved in extracting fields from text input.
 
 ## Run locally
 
