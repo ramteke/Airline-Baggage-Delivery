@@ -144,3 +144,48 @@ npm start
 ```
 
 Open [http://127.0.0.1:1455/](http://127.0.0.1:1455/). In VS Code, run **Run GateCarry Airport Baggage Delivery**. Press **Ctrl+C** in the terminal to stop the server.
+
+## Tutorial 1: RAG (Retrieval-Augmented Generation)
+
+### What is RAG?
+
+RAG is a way to answer a question using relevant information retrieved from an external knowledge source at request time. Instead of relying only on facts remembered during model training, an application searches its own documents, selects useful passages, and makes those passages available as supporting context. This is retrieval plus augmentation; it is not model fine-tuning.
+
+In a fully generative RAG system, a language model also writes an answer using the retrieved passages. GateCarry uses the RAG name for its policy-retrieval component, but its current policy path is deliberately extractive and deterministic: it finds local policy passages and either shows them as context/citations or composes a response from the passages. It does not send the retrieved policy text to a model for answer generation.
+
+### Which model does GateCarry use for RAG?
+
+**No model is used by the policy retrieval itself.** `search_baggage_policies` uses TypeScript keyword-overlap scoring over local Markdown files. It does not call ChatGPT, Ollama, an embedding model, or a reranker.
+
+The model configured in Settings is separate. The natural-language chat path calls trip extraction first, using the selected ChatGPT or Ollama model to extract fields such as hotel, airport, terminal, date, flight time, bag count, and weight. Even a policy-only chat message passes through that extraction call, but the model is not used to search/rank policy chunks or write the policy answer. It also does not decide availability or set a price. If model extraction fails, the app falls back to local parsing. The structured trip form does not call a model. Ollama's default configured model is `qwen3:1.7b`; ChatGPT is the default provider and uses the selected model, or discovers an account-visible model when none has been selected. Therefore there is no single “RAG model” in this project.
+
+### How the policy retrieval flow works
+
+1. **Load the knowledge source.** On first search, the policy component reads `.md` files from [`knowledge/policies/`](./knowledge/policies/). YAML-style frontmatter is read as metadata (`policyVersion`, `airportOrServiceArea`, `effectiveDate`, and `accessClassification`). Each Markdown `##` section becomes a searchable chunk. Chunks are cached in memory for the process lifetime.
+2. **Build a query.** For a policy-only chat question, the user's message is searched directly. The structured form first runs deterministic availability and builds a query from airport, terminal, bag count, weight, flight-buffer/cut-off terms, and the resulting reason code. In natural-language trip chat, an available result uses general delivery-policy terms; an unavailable result uses its reason code and explanation. The structured form follows the same availability-then-policy-search order without a model call.
+3. **Score the chunks.** The search lowercases text, extracts unique alphanumeric terms, and ignores terms shorter than three characters. Each query term adds **3 points** if it appears in the section heading, plus up to **3 points** for occurrences in the section body. Chunks with a score above zero are sorted by score; the default result limit is three.
+4. **Retrieve through MCP.** [`PolicyRagAgent.retrieve`](./src/agents/policy-rag-agent.ts) calls the `search_baggage_policies` MCP tool registered in [`src/mcp/server.ts`](./src/mcp/server.ts). The tool returns the passage text, file/section source, metadata, and score.
+5. **Augment the application response.** For policy-only questions, the request agent composes its reply from the returned passage text and includes those passages for the UI. For availability requests, the availability result remains the decision; retrieved passages are returned alongside it as policy context and citations. No model is asked to synthesize the retrieved passages.
+
+```mermaid
+flowchart LR
+    Q[Policy question or trip result] --> S[Build search query]
+    S --> C[Split local Markdown into section chunks]
+    C --> R[Weighted keyword scoring]
+    R --> M[MCP search_baggage_policies]
+    M --> P[Top matching passages and source metadata]
+    P --> A[Show policy context/citations]
+    D[Deterministic availability rules] --> A
+```
+
+For example, a question about the flight safety buffer can match the **Flight safety buffer** section in [`baggage-delivery.md`](./knowledge/policies/baggage-delivery.md). The response is grounded in that stored passage. For a complete trip request, GateCarry separately checks live/configured route and capacity data with deterministic rules, then displays the availability result alongside any matching policy passages.
+
+### What this implementation does not do
+
+- It does not use embeddings, a vector database, semantic similarity, BM25, an LLM reranker, or an LLM-generated policy answer.
+- It does not use the policy frontmatter as search filters. The metadata is attached to returned chunks, but airport/service area, effective date, and access classification are not currently enforced by the lexical search.
+- Policy text does not override operational availability, capacity, timing, eligibility, quote, or booking rules. Those are handled by application logic and operational tools.
+- Keyword overlap can miss a relevant passage when a question uses different wording from the policy. Include terms likely to appear in the policy heading or body when searching.
+- Policy Markdown is read once and cached in memory. Restart the app after editing a policy file so a new process loads the updated chunks.
+
+The search implementation is in [`src/agents/policy-rag-agent.ts`](./src/agents/policy-rag-agent.ts); the chat and availability flows that call it are in [`src/agents/request-trip-agent.ts`](./src/agents/request-trip-agent.ts) and [`src/index.ts`](./src/index.ts).
