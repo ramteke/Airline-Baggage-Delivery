@@ -21,6 +21,16 @@
     <div class="header-japan"><small>JAPAN</small><strong>手ぶら旅行</strong></div>
   </header>
   <main class="shell">
+    <section id="booking-insights" class="core-step booking-insights" aria-label="Two-day booking overview">
+      <div class="booking-tabs" role="tablist" aria-label="Booking overview">
+        <button id="airport-slots-tab" type="button" role="tab" aria-selected="true" aria-controls="airport-slots-panel">Airport slots</button>
+        <button id="daily-revenue-tab" type="button" role="tab" aria-selected="false" aria-controls="daily-revenue-panel" tabindex="-1">Daily revenue</button>
+      </div>
+      <p id="booking-insights-status" class="booking-insights-note" role="status">Loading booking data…</p>
+      <div id="airport-slots-panel" class="booking-tab-panel" role="tabpanel" aria-labelledby="airport-slots-tab" tabindex="0"></div>
+      <div id="daily-revenue-panel" class="booking-tab-panel" role="tabpanel" aria-labelledby="daily-revenue-tab" tabindex="0" hidden></div>
+    </section>
+
     <nav class="flow-steps" aria-label="Delivery steps">
       <a href="#step-check"><span>01</span><b>Check availability</b></a>
       <a href="#step-book"><span>02</span><b>Book delivery</b></a>
@@ -46,6 +56,7 @@
           <button id="check-button" class="button primary" type="submit">Check availability <span>→</span></button>
         </div>
         <p class="form-note">This check does not create a booking.</p>
+        <p id="airport-booking-slots" class="form-note" hidden></p>
       </form>
     </section>
 

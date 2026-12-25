@@ -2,9 +2,15 @@
 
 ## Introduction
 
-Travelers leaving a hotel may need their baggage delivered to an airport terminal before a later flight. The key questions are whether the hotel and terminal are served, whether the pickup cutoff and route capacity allow delivery, and whether the expected arrival leaves enough time before departure. A booking should only be made after those checks pass, and the delivery should only be marked complete after the traveler confirms the baggage has reached the airport.
+**GateCarry** is an AI-assisted application inspired by the baggage-delivery services commonly seen at Japanese airports, making travel more convenient by arranging luggage delivery from hotels to airports. It connects natural-language trip requests to a transactional booking workflow: validate the destination and delivery timing, check availability, present a quote, confirm the booking, and track handling completion. A traveler requesting delivery to Haneda before an evening flight follows the same business workflow whether the request begins in a structured form or a conversation.
 
-GateCarry guides the traveler through that use case in one page: **check availability → book an available route → confirm handling complete**. For example, a traveler can enter “two bags, 36 kg, from Sakura Hotel to Haneda Terminal 3 for an 8 PM flight” in the structured form or describe the same request in the text popup.
+The architecture separates **language interpretation, policy retrieval, and transaction processing**. The model extracts trip details, while application logic identifies missing information and controls eligibility, pricing, quota allocation, and booking state. Online bookings and in-person entries share a single airport/day quota ledger. Versioned policy documents provide airport- and date-scoped guidance through RAG, with source citations and explicit insufficient-evidence or conflict outcomes; operational records remain authoritative for availability and confirmation.
+
+**Model Context Protocol (MCP)** provides the tool interface between workflow agents and business operations. Validated inputs and outputs, structured outcome categories, operation IDs, and bounded retries define how each interaction succeeds or recovers. Stable idempotency keys support repeatable booking requests, SQLite checkpoints preserve workflow progress, and a durable notification outbox separates booking confirmation from message delivery. Ambiguous remote responses enter a reconciliation flow instead of being treated as definite failures.
+
+Built with **TypeScript, Node.js, and SQLite**, GateCarry is a runnable architecture demonstration covering AI integration, domain boundaries, transactional consistency, and failure recovery. The current implementation supports local demo operations and a configurable operations gateway; live courier fulfillment and production-scale validation are outside its demonstrated scope.
+
+![GateCarry interface showing the two-day revenue dashboard and hotel-to-airport trip form](./docs/images/gatecarry-ui.png)
 
 ## User flow
 
@@ -22,17 +28,17 @@ The interface keeps the next action clear: unavailable requests stop at Step 1, 
 |---|---|---|
 | Browser UI | HTML, CSS, vanilla JavaScript | Structured trip form, text-request popup, quote review, booking, and completion confirmation. No frontend framework. |
 | HTTP backend | Node.js 22.13+ and strict TypeScript, using the built-in `http` server | Serves the page and exposes the workflow endpoints in [`src/index.ts`](./src/index.ts). |
-| Input validation | Zod v4 | Validates API request bodies and MCP tool arguments. |
+| Input/output contracts | Zod v4 | Validates API and MCP tool inputs, MCP tool data outputs, and the shared MCP result envelope. |
 | Application agents | TypeScript workflow classes | `AvailabilityAgent`, `BookingOperationsAgent`, and `TrackingCustomerCareAgent` coordinate the steps. The optional `RequestTripAgent` extracts fields from natural-language input. Agent classes orchestrate work; deterministic application rules own eligibility, price, and booking decisions. |
-| Tool transport | Model Context Protocol (MCP) TypeScript client/server using stdio JSON-RPC | Routes agent/application requests to local operational tools. The MCP server validates and authorizes tool arguments. |
+| Tool transport | Model Context Protocol (MCP) TypeScript client/server using stdio JSON-RPC | Routes agent/application requests to operational tools with typed outcomes, operation IDs, deadlines, and retry guidance. |
 | Operational tools | Deterministic TypeScript functions registered as MCP tools | Validate availability, retrieve policy context, quote, book, and update delivery status. See the operation reference below. |
-| Model / AI | OpenAI SDK and OpenAI Agents SDK | The text-request popup calls `RequestTripAgent` and `ModelGateway` to extract trip fields. ChatGPT plan access uses the public Responses API. Ollama uses the Agents SDK `Runner` with its OpenAI-compatible Chat Completions endpoint. The structured form does not invoke a model; model output never decides availability or price. |
-| RAG | Local Markdown policy files and weighted lexical search | `PolicyRagAgent` retrieves relevant policy passages by term overlap. It uses no embeddings or vector database; retrieved policy text is context and does not override availability rules. |
-| Persistence | Node built-in `node:sqlite` | `.data/gatecarry.sqlite3` stores model settings, quotes, bookings, status history, notifications, and workflow traces. Existing JSON stores are imported once on first startup and retained as migration backups. ChatGPT OAuth credentials remain separately protected by Windows DPAPI. |
+| Model / AI | OpenAI SDK and OpenAI Agents SDK | The configured ChatGPT or Ollama model extracts trip fields, suggests alternate policy-search terms, and explains retrieved evidence. ChatGPT uses the Responses API; Ollama uses the Agents SDK `Runner` with its OpenAI-compatible endpoint. The structured form bypasses trip extraction; model output never decides availability or price. |
+| RAG | Local Markdown policy files and weighted lexical search | The configured model can expand query vocabulary; deterministic code filters and ranks policy passages. No embeddings or vector database are used. Retrieved policy evidence does not override operational availability. |
+| Persistence | Node built-in `node:sqlite` | `.data/gatecarry.sqlite3` stores model settings, quotes, bookings, status history, the shared channel-slot ledger, booking-operation outcomes, notification outbox, and incrementally checkpointed workflow traces. Existing JSON stores are imported once on first startup and retained as migration backups. ChatGPT OAuth credentials remain separately protected by Windows DPAPI. |
 
 The active persistence layer is SQL, not JSON. SQLite schema and legacy import logic are in [`src/domain/database.ts`](./src/domain/database.ts); booking and quote queries are in [`src/domain/booking-store.ts`](./src/domain/booking-store.ts). Route configuration and policy documents are maintained locally. MCP tool definitions are in [`src/mcp/server.ts`](./src/mcp/server.ts), and the client is in [`src/mcp/client.ts`](./src/mcp/client.ts). Node's built-in SQLite API is currently classified as release-candidate stability in the [official documentation](https://nodejs.org/api/sqlite.html); this avoids the extra Windows C++ toolchain required by native SQLite packages.
 
-The text-request path uses a model only to extract explicit trip facts. If a provider is unavailable, the request agent can fall back to local parsing and ask for missing details. Both input methods ultimately use the same availability and booking rules.
+The text-request path uses the configured model to extract explicit trip facts and, for policy questions, explain retrieved evidence. If the provider is unavailable, trip requests fall back to local parsing and policy questions fall back to cited source passages. Both input methods use the same availability and booking rules.
 
 ### MCP operation tools
 
@@ -42,14 +48,19 @@ The text-request path uses a model only to extract explicit trip facts. If a pro
 | `check_hotel_service_area` | Checks whether a hotel/airport/terminal route is supported. | Resolves the hotel and airport, verifies terminal support, the hotel's service-airport list, and a matching route; returns a boolean and reason code. | Separate helper; Step 1 uses the combined availability tool. |
 | `get_same_day_cutoff` | Returns the route's cutoff and timezone. | Resolves the hotel and route, then returns the configured cutoff and hotel timezone, or a route-unavailable result. | Separate helper; Step 1 uses the combined availability tool. |
 | `check_courier_capacity` | Checks remaining bag capacity for a route/date. | Resolves the hotel and route, reads remaining capacity for that pickup date, and returns capacity plus an availability reason code. | Separate helper; Step 1 uses the combined availability tool. |
-| `search_baggage_policies` | Retrieves relevant local policy passages. | Splits the query into terms, scores Markdown policy chunks using section/body term overlap, and returns the highest-scoring passages. | Supplies policy context after Step 1; it does not determine availability. |
-| `quote_baggage_delivery` | Rechecks eligibility and prices the requested delivery. | Runs the full availability check again; if eligible, multiplies the route's per-bag price by bag count and saves an expiring quote. | **Step 2 — Review quote** |
-| `create_baggage_booking` | Creates or reuses a booking after traveler confirmation. | Looks up the idempotency key first, then validates quote expiry, request match, and one-time confirmation proof. It rechecks availability before saving a booking and initial status-history row; a configured operations gateway can handle the external booking. | **Step 2 — Book delivery** |
+| `search_baggage_policies` | Retrieves airport/date-applicable policy evidence. | Filters versioned Markdown chunks, scores heading/body term overlap, and returns `SUFFICIENT`, `INSUFFICIENT_EVIDENCE`, or `CONTRADICTORY` with passages and citations. | Supplies policy context after Step 1; it does not determine availability. |
+| `quote_baggage_delivery` | Rechecks eligibility and prices the requested delivery. | Uses a caller-stable quote idempotency key; retries return the same expiring quote. If eligible, multiplies the route's per-bag price by bag count. | **Step 2 — Review quote** |
+| `create_baggage_booking` | Creates or reconciles a booking after traveler confirmation. | Uses the quote ID as the booking idempotency key, rechecks availability, and reserves the shared airport/day quota. Remote timeouts return an unknown outcome for reconciliation rather than starting a new booking. | **Step 2 — Book delivery** |
+| `record_in_person_booking` | Reserves one in-person request in the shared airport/day quota. | Uses the caller's idempotency key and the same `airport_request_slots` ledger as online booking confirmation. | Operations entry; consumes one airport/day request slot. |
+| `cancel_in_person_booking` | Releases an in-person request quota slot. | Takes the original reservation ID; an uncertain result must be reconciled before another cancellation attempt. | Operations entry. |
+| `get_in_person_booking_status` | Checks an in-person reservation by its original key. | Reads the shared quota ledger without creating another reservation. | Reconciliation after an uncertain in-person reservation. |
+| `reconcile_booking_operation` | Checks the remote outcome of an online booking operation. | Looks up the original idempotency key and imports a found booking into local durable state. | Reconciliation after an uncertain booking response. |
 | `list_baggage_bookings` | Returns saved bookings and status history. | Reads booking records and their ordered status-history rows from SQL, or requests them from a configured operations gateway. | Loads saved deliveries in **Step 3**. |
 | `get_baggage_status` | Reads one booking by reference. | Retrieves the booking and its ordered status history from SQL, or from a configured operations gateway. | Backend lookup; the current UI loads the booking list. |
-| `update_baggage_status` | Advances a booking through an allowed status transition. | Checks the transition map, updates the booking row, and appends a timestamped status-history entry with the supplied note; a configured gateway can perform the update. | **Step 3 — Confirm handling complete** (`DELIVERED`) |
-| `send_booking_notification` | Queues or forwards a booking notification. | Verifies the booking exists, then inserts a notification into the SQL outbox or sends it to a configured operations gateway. | Backend-only; no notification control in the current UI. |
-| `list_booking_notifications` | Lists notifications, optionally filtered by booking. | Queries the SQL notification table by booking reference, or reads from the configured operations gateway. | Backend-only; no notification screen in the current UI. |
+| `update_baggage_status` | Advances a booking through an allowed status transition. | Checks the transition map, updates the booking row, and appends a timestamped status-history entry. Remote retries use a deterministic booking/status idempotency key. | **Step 3 — Confirm handling complete** (`DELIVERED`) |
+| `send_booking_notification` | Queues a booking notification. | Writes to the durable SQL outbox; the production MCP process dispatches queued rows with idempotent retry. | Backend-only; no notification control in the current UI. |
+| `list_booking_notifications` | Lists notifications, optionally filtered by booking. | Queries the SQL notification outbox by booking reference. | Backend-only; no notification screen in the current UI. |
+| `get_notification_operation` | Checks whether an idempotent notification request reached the outbox. | Reads the durable outbox by the caller's idempotency key. | Reconciliation after an uncertain notification enqueue. |
 | `get_operations_overview` | Summarizes route capacity and booking activity. | Reads routes, bookings, and notifications, calculates remaining/reserved capacity, and groups bookings by status. | Backend-only; no Operations screen in the current UI. |
 
 ## Architecture overview
@@ -76,7 +87,7 @@ flowchart TB
     API --> UI
 ```
 
-The structured form bypasses the model. For text requests, the model only extracts trip facts; application rules and operation tools decide eligibility, pricing, booking, and completion. Policy search supplies context and does not make those decisions.
+The structured form bypasses model-based trip extraction. Policy retrieval may still use the configured model to suggest alternate search terms. For text requests, the model extracts trip facts and can explain retrieved policy passages; application rules and operation tools decide eligibility, pricing, booking, and completion. Policy explanations do not override those decisions.
 
 ## Sequence diagram: baggage delivery request
 
@@ -131,7 +142,7 @@ sequenceDiagram
     end
 ```
 
-The API and workflow agents coordinate each stage. MCP tools apply the operational rules and access local data; the model is only involved in extracting fields from text input.
+The API and workflow agents coordinate each stage. MCP tools apply operational rules and access local data. The structured form does not use a model to extract trip details or decide availability; policy retrieval may use the configured model to expand search terms.
 
 ## Run locally
 
@@ -145,47 +156,195 @@ npm start
 
 Open [http://127.0.0.1:1455/](http://127.0.0.1:1455/). In VS Code, run **Run GateCarry Airport Baggage Delivery**. Press **Ctrl+C** in the terminal to stop the server.
 
-## Tutorial 1: RAG (Retrieval-Augmented Generation)
+## Local MCP endpoint
+
+GateCarry's web application uses the MCP server over stdio. To expose the same tool registry to other local MCP clients, start a separate Streamable HTTP MCP process after building:
+
+```powershell
+npm run build
+npm run mcp:http
+```
+
+The endpoint is `http://127.0.0.1:1456/mcp` by default. Set `GATECARRY_MCP_HTTP_PORT` to choose another port. It binds only to loopback and validates the request Host and any Origin headers. The stdio transport remains available for GateCarry's own client.
+
+## Concepts 1: RAG (Retrieval-Augmented Generation)
 
 ### What is RAG?
 
 RAG is a way to answer a question using relevant information retrieved from an external knowledge source at request time. Instead of relying only on facts remembered during model training, an application searches its own documents, selects useful passages, and makes those passages available as supporting context. This is retrieval plus augmentation; it is not model fine-tuning.
 
-In a fully generative RAG system, a language model also writes an answer using the retrieved passages. GateCarry uses the RAG name for its policy-retrieval component, but its current policy path is deliberately extractive and deterministic: it finds local policy passages and either shows them as context/citations or composes a response from the passages. It does not send the retrieved policy text to a model for answer generation.
+GateCarry uses this pattern for policy questions in chat: deterministic retrieval finds airport/date-applicable passages, and the configured language model explains those passages with citations. The application returns an insufficient-evidence response instead of asking the model to fill gaps when retrieval is weak or conflicting. If generation fails, it returns the applicable source passages without a generated explanation.
 
 ### Which model does GateCarry use for RAG?
 
-**No model is used by the policy retrieval itself.** `search_baggage_policies` uses TypeScript keyword-overlap scoring over local Markdown files. It does not call ChatGPT, Ollama, an embedding model, or a reranker.
+**RAG uses the provider and model selected in Settings** for optional query expansion and policy explanation. Select ChatGPT to use the existing signed-in Responses API integration, or Ollama to use the configured local model (default `qwen3:1.7b`). No separate RAG model setting is needed. ChatGPT uses the selected model, or discovers an account-visible model when none is selected.
 
-The model configured in Settings is separate. The natural-language chat path calls trip extraction first, using the selected ChatGPT or Ollama model to extract fields such as hotel, airport, terminal, date, flight time, bag count, and weight. Even a policy-only chat message passes through that extraction call, but the model is not used to search/rank policy chunks or write the policy answer. It also does not decide availability or set a price. If model extraction fails, the app falls back to local parsing. The structured trip form does not call a model. Ollama's default configured model is `qwen3:1.7b`; ChatGPT is the default provider and uses the selected model, or discovers an account-visible model when none has been selected. Therefore there is no single “RAG model” in this project.
+Retrieval and generation have different jobs. Before calling `search_baggage_policies`, the selected model can suggest alternate terms for the query; if it is unavailable, the original query and built-in synonyms are used. The MCP tool then filters and ranks local Markdown passages deterministically—it does not delegate passage selection or scoring to the model. The Policy Explanation Agent sends the question and retrieved evidence to the selected model. The model returns structured claims with passage IDs and verbatim quotes. The app checks the response schema, verifies citation IDs and quoted text, and displays the answer alongside full supporting passages. These checks verify references, not that a model's interpretation is always correct.
+
+Only sufficiently supported policy questions enter generation. Weak or contradictory retrieval abstains; the model can also abstain when retrieved passages do not answer the question. A model error, timeout, or invalid citation produces a labeled extractive fallback. Generation permits one model turn with a 30-second inference deadline and no provider retries. The structured trip form continues to work without a model; operational slot counts, prices, and booking outcomes remain tool-owned.
 
 ### How the policy retrieval flow works
 
-1. **Load the knowledge source.** On first search, the policy component reads `.md` files from [`knowledge/policies/`](./knowledge/policies/). YAML-style frontmatter is read as metadata (`policyVersion`, `airportOrServiceArea`, `effectiveDate`, and `accessClassification`). Each Markdown `##` section becomes a searchable chunk. Chunks are cached in memory for the process lifetime.
-2. **Build a query.** For a policy-only chat question, the user's message is searched directly. The structured form first runs deterministic availability and builds a query from airport, terminal, bag count, weight, flight-buffer/cut-off terms, and the resulting reason code. In natural-language trip chat, an available result uses general delivery-policy terms; an unavailable result uses its reason code and explanation. The structured form follows the same availability-then-policy-search order without a model call.
-3. **Score the chunks.** The search lowercases text, extracts unique alphanumeric terms, and ignores terms shorter than three characters. Each query term adds **3 points** if it appears in the section heading, plus up to **3 points** for occurrences in the section body. Chunks with a score above zero are sorted by score; the default result limit is three.
-4. **Retrieve through MCP.** [`PolicyRagAgent.retrieve`](./src/agents/policy-rag-agent.ts) calls the `search_baggage_policies` MCP tool registered in [`src/mcp/server.ts`](./src/mcp/server.ts). The tool returns the passage text, file/section source, metadata, and score.
-5. **Augment the application response.** For policy-only questions, the request agent composes its reply from the returned passage text and includes those passages for the UI. For availability requests, the availability result remains the decision; retrieved passages are returned alongside it as policy context and citations. No model is asked to synthesize the retrieved passages.
+1. **Ask a policy question.** For example: “What items can I pack for delivery to Haneda?”
+2. **Expand the search language.** The configured model may suggest policy terms that mean the same thing; if it is unavailable, the original wording is still searched.
+3. **Find the relevant rules.** GateCarry searches its policy documents and uses the airport and travel date, when known, to select applicable guidance. Updated documents are picked up automatically.
+4. **Check the evidence.** If the matches are too weak or the rules conflict, GateCarry says it cannot provide a supported answer instead of guessing.
+5. **Explain the policy.** The ChatGPT or Ollama model selected in Settings receives the question and the relevant policy passages, then prepares an explanation with citations.
+6. **Show the answer and its sources.** GateCarry checks that the citations and quoted text exist in the retrieved passages. If the model is unavailable or those checks fail, it shows the source passages directly.
 
 ```mermaid
 flowchart LR
-    Q[Policy question or trip result] --> S[Build search query]
-    S --> C[Split local Markdown into section chunks]
-    C --> R[Weighted keyword scoring]
-    R --> M[MCP search_baggage_policies]
-    M --> P[Top matching passages and source metadata]
-    P --> A[Show policy context/citations]
-    D[Deterministic availability rules] --> A
+    Q[Policy question] --> X[Configured model suggests alternate terms]
+    X --> P[Deterministic scoped policy search]
+    Q --> P
+    P --> E{Enough supporting evidence?}
+    E -->|Yes| M[ChatGPT or Ollama explains]
+    M --> A[Answer with sources]
+    E -->|No| N[Explain the evidence gap]
 ```
 
-For example, a question about the flight safety buffer can match the **Flight safety buffer** section in [`baggage-delivery.md`](./knowledge/policies/baggage-delivery.md). The response is grounded in that stored passage. For a complete trip request, GateCarry separately checks live/configured route and capacity data with deterministic rules, then displays the availability result alongside any matching policy passages.
+**Policy guidance is separate from booking decisions.** Available slots, prices, and booking confirmation come from operational tools and records—not from the model's policy explanation. A trip availability check can display supporting policy passages without asking a model to generate a policy answer.
 
 ### What this implementation does not do
 
-- It does not use embeddings, a vector database, semantic similarity, BM25, an LLM reranker, or an LLM-generated policy answer.
-- It does not use the policy frontmatter as search filters. The metadata is attached to returned chunks, but airport/service area, effective date, and access classification are not currently enforced by the lexical search.
+- Retrieval does not use embeddings, a vector database, vector similarity, BM25, or an LLM reranker. The model may expand query vocabulary, but deterministic code filters and scores passages and the model explains evidence only after retrieval.
+- Access-classification metadata is preserved but is not an authorization filter; access control is outside this RAG retrieval step.
 - Policy text does not override operational availability, capacity, timing, eligibility, quote, or booking rules. Those are handled by application logic and operational tools.
 - Keyword overlap can miss a relevant passage when a question uses different wording from the policy. Include terms likely to appear in the policy heading or body when searching.
-- Policy Markdown is read once and cached in memory. Restart the app after editing a policy file so a new process loads the updated chunks.
+- Cache freshness uses a content fingerprint checked on each search. A policy writer should update a file atomically so the next search sees a complete version.
 
 The search implementation is in [`src/agents/policy-rag-agent.ts`](./src/agents/policy-rag-agent.ts); the chat and availability flows that call it are in [`src/agents/request-trip-agent.ts`](./src/agents/request-trip-agent.ts) and [`src/index.ts`](./src/index.ts).
+
+## Japan airport database baseline (v1)
+
+The launch catalog uses the eight busiest airports in the [Kansai Airports FY2025 passenger comparison](https://rs.kansai-airports.co.jp/business/advertising/airport_kix.pdf), including both major Tokyo passenger gateways. Catalog inclusion does not activate a hotel route.
+
+| Market | Airports |
+|---|---|
+| Tokyo | Haneda (`HND`), Narita (`NRT`) |
+| Osaka / Kansai | Kansai (`KIX`), Itami (`ITM`) |
+| Fukuoka | Fukuoka (`FUK`) |
+| Sapporo | New Chitose (`CTS`) |
+| Okinawa | Naha (`OKA`) |
+| Nagoya | Chubu Centrair (`NGO`) |
+
+| Rule | v1 definition |
+|---|---|
+| Daily request cap | **30 total confirmed requests per airport** per planned airport drop-off date in Japan Standard Time (JST), shared by in-person and online bookings. A multi-bag booking is one request; quotes do not consume this cap. The quota is not measured in bags and there is no separate physical holding-capacity limit. |
+| Departure planning slots | Daily at **05:00, 07:00, 09:00, 11:00, 13:00, 15:00, 17:00, 19:00, and 21:00 JST**. A two-hour cadence starting at 05:00 does not land at 22:00. These are placeholder planning slots, not verified flights or courier pickup times. |
+| Maximum hold | **48 hours** from airport receipt, not from hotel pickup. |
+| Holding price | **¥5,000 per request** for up to 24 hours; **¥2,000 extra** for more than 24 and up to 48 hours (**¥7,000 total**). This assumes per-request rather than per-bag pricing. |
+
+The additive [`japan-airport-catalog-v1` migration](./src/domain/database.ts) seeds `airport_service_catalog`, `airport_service_policies`, and `airport_departure_template_slots` when GateCarry opens its database. It preserves existing bookings and quotes. The catalog does not activate additional routes or change demo quote pricing.
+
+### Running booking-slot count
+
+The demo reads the airport's limit from SQLite and subtracts confirmed bookings across all routes and terminals for that airport and date. Online bookings and in-person bookings share the same 30-slot quota; quotes do not consume a slot. Completed or cancelled online bookings still count toward this daily request limit. Retrying a successful online confirmation returns the same booking. For the demo's same-day routes, the planned drop-off date is the pickup date in JST.
+
+The dashboard refreshes the two-day counts every 15 seconds while visible. The Airport slots tab can record and undo one in-person booking at a time; these records consume the same quota used by online bookings. `GET /api/airport-booking-slots?airportCode=HND&serviceDate=YYYY-MM-DD` returns the limit, channel counts, and remaining slots. Availability and quotes can report that the airport is full, but only booking confirmation or recording an in-person booking consumes a slot. Online confirmation checks the airport limit and remaining demo courier bag capacity in one database transaction. In-person slot entries have no booking amount, so they do not appear in the revenue totals.
+
+**The 30-request airport quota and courier bag capacity are separate.** The quota is shared across online and in-person requests. There is no additional airport holding-capacity counter or allocation per placeholder departure slot.
+
+### Two-day dashboard tabs
+
+**Airport slots** shows the remaining daily quota at each catalog airport and marks airports without a configured courier route. **Daily revenue** shows the saved booking amounts and booking count across airports for each service date, excluding cancellations. These are booked amounts, not payments collected.
+
+Both tabs use the same rolling window of **today and tomorrow in Japan time** and refresh after a booking attempt and every 15 seconds while the page is visible. The window filters the dashboard only; it does not delete or modify older bookings.
+
+## Booking workflow reliability
+
+- Online confirmations and in-person requests reserve from the same `airport_request_slots` ledger. The online booking row, quota allocation, and confirmation-notification outbox entry commit together in local mode.
+- Each execution-trace event is checkpointed to SQLite as it is added, before the next workflow operation is called. Completed runs retain the full trace.
+- Production booking confirmation writes a durable operation record using the quote ID as its idempotency key before calling the operations gateway. If the response is lost, GateCarry looks up that same key. If it still cannot determine the result, the API returns **202 / UNKNOWN**; the UI offers a status check for the original operation, not a new booking key. Its quota allocation stays reserved while unresolved.
+- Booking-confirmation notifications are saved to a durable outbox separately from the booking response. In production, the MCP process dispatches them with a notification ID as the idempotency key and retries failures with backoff; notification delivery does not reverse a confirmed booking.
+- The natural-language agent, reference-data endpoint, and MCP availability tools load operational facts through the same provider. Local demo data supplies all catalog airports but has terminal and route detail only where configured; gateway mode uses the gateway's operational catalog.
+
+The production operations gateway remains the authority for route, schedule, and capacity facts. Its booking create/list operations must honor the idempotency key, and its notification endpoint must honor notification idempotency for safe retries. GateCarry's SQLite quota ledger is shared by online and in-person channels within this instance.
+
+## What is MCP?
+
+The **Model Context Protocol (MCP)** gives AI applications a standard way to **discover tools, request their execution, and receive their results**.
+
+Think of it as **Yellow Pages plus a standard phone call**: the directory describes what services are available, and the calling interface lets a client use the selected service. MCP is not the agent or the business logic.
+
+**The agent or application chooses the tool. The MCP server invokes that tool; it does not choose the business action.** It is not a redirect asking the agent to contact a separate tool endpoint.
+
+### Which component does what?
+
+| Component | Its job |
+|---|---|
+| **Agent** | Coordinates the request, requests the required tool operation, receives its result, and determines the next step. |
+| **MCP client** | Sends the tool request to the server and passes the returned result back to the calling agent. |
+| **MCP server** | Receives the request, validates the arguments, invokes the named tool, and returns its result through MCP. |
+| **Tool** | Executes application code—for example, searching policy documents or checking booking availability. |
+| **RAG workflow** | Retrieves relevant passages and combines them with the question to provide evidence for an answer. |
+| **Model** | Interprets the request or explains retrieved policy evidence. It does not directly execute business operations. |
+
+### Example: a policy question in GateCarry
+
+A traveler asks: **“What can I pack for delivery to Haneda tomorrow?”**
+
+The Request Agent identifies the question's context and asks the Policy & RAG Agent to retrieve applicable guidance. That component calls the policy-search tool through MCP.
+
+The complete round trip is:
+
+**Request:** Calling agent → MCP client → MCP server → Tool
+
+**Result:** Tool → MCP server → MCP client → Calling agent
+
+In this example, the calling component is the Policy & RAG Agent, which then returns the retrieved evidence to the Request Agent. The tool does not send its result directly to the model.
+
+~~~mermaid
+sequenceDiagram
+    participant Agent as Request Agent
+    participant RAG as Policy & RAG Agent
+    participant Client as MCP Client
+    participant Server as MCP Server
+    participant Tool as Policy-search tool
+    participant Model as ChatGPT / Ollama
+
+    Agent->>RAG: Find packing guidance for HND and the travel date
+    Note over RAG: May first ask the model for alternate search terms
+    RAG->>Client: Call search_baggage_policies with question, airport, date
+    Client->>Server: MCP tool request
+    Server->>Tool: Validate inputs and invoke the tool
+    Tool->>Tool: Search applicable policy documents
+    Tool-->>Server: Passages, sources, and evidence status
+    Server-->>Client: MCP result containing the tool output
+    Client-->>RAG: Return the parsed tool result
+    RAG-->>Agent: Return retrieved policy evidence
+
+    Agent->>RAG: Explain the question using the evidence
+    RAG->>Model: Question plus supporting passages
+    Model-->>RAG: Explanation with citations
+    RAG->>RAG: Check citation references and quoted text
+    RAG-->>Agent: Answer with its supporting passages
+    Note over Agent: Present the answer to the traveler
+~~~
+
+The tool inputs are the **question, airport, date, and optional search terms**. Its output is **policy passages, source/version details, and an evidence status**. MCP carries these inputs and outputs; it does not itself search documents or write the explanation. Model calls use the configured provider integration, not MCP.
+
+If evidence is weak or conflicting, GateCarry reports that gap instead of generating a supported answer. If the explanation model fails, it returns the retrieved passages directly.
+
+For booking availability, the same MCP round trip calls an availability tool instead. That tool checks operational data and business rules; a policy explanation cannot confirm availability or create a booking.
+
+## Where GateCarry's MCP server runs
+
+The server is local, not a publicly hosted service. Both transports expose the same registered tool set:
+
+| Transport | Where it runs | Who connects |
+|---|---|---|
+| **stdio** | GateCarry's API launches the MCP server as a child process. | GateCarry's built-in MCP client communicates through the process's stdin/stdout. |
+| **Streamable HTTP** | A separate process listens at `http://127.0.0.1:1456/mcp` by default. | Other MCP-compatible clients on the same machine connect to this URL. |
+
+Start the HTTP endpoint with `npm run mcp:http` after building. `GATECARRY_MCP_HTTP_PORT` selects a different port. The listener binds to loopback and checks Host and Origin headers.
+
+The shared tools are registered in [the MCP server](./src/mcp/server.ts); [the built-in client](./src/mcp/client.ts) uses stdio, and [the HTTP entry point](./src/mcp/http-server.ts) exposes the localhost endpoint.
+
+### Why use MCP rather than call a function directly?
+
+Direct function calls can perform the same business work. MCP makes that work accessible through a reusable interface: another MCP-compatible application can discover and call GateCarry's tools without custom integration code for each operation.
+
+**In the current GateCarry implementation, application code chooses most tool calls.** MCP provides the communication and execution interface; it does not make the workflow autonomous or give the model authority over business rules.
+
+Read-only lookups have deadlines and bounded retries. An uncertain state-changing result is reconciled using the original operation rather than blindly creating another booking.

@@ -63,7 +63,10 @@ export class ExecutionTrace {
   private completedAt = this.startedAt;
   private status: WorkflowRunStatus = "IN_PROGRESS";
   private summary = "Workflow is processing.";
-  constructor(private readonly event: string) {}
+  constructor(
+    private readonly event: string,
+    private readonly onCheckpoint?: (snapshot: ExecutionTraceSnapshot) => void
+  ) {}
 
   add(step: Omit<TraceStep, "number" | "timestamp" | "stage" | "type" | "category" | "status" | "recordedBy"> & Partial<Pick<TraceStep, "category" | "status">>): void {
     const category = step.category ?? categoryFor(step.handler);
@@ -77,6 +80,7 @@ export class ExecutionTrace {
       recordedBy: "GateCarry execution trace",
       ...redact(step) as Omit<TraceStep, "number" | "timestamp" | "stage" | "type" | "category" | "status" | "recordedBy">
     });
+    this.onCheckpoint?.(this.snapshot());
   }
 
   finish(status: Exclude<WorkflowRunStatus, "IN_PROGRESS">, summary: string, historyPersisted = false): ExecutionTraceSnapshot {

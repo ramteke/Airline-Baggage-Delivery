@@ -13,8 +13,14 @@ import { PolicyRagAgent } from "./agents/policy-rag-agent.js";
 import { ollamaModels } from "./providers/model-gateway.js";
 import { chatGPTAccessToken, chatGPTStatus, completeChatGPTAuthorization, listChatGPTModels, signOutChatGPT, startChatGPTAuthorization } from "./providers/chatgpt-auth.js";
 import { readModelSettings, updateModelSettings, validateOllamaUrl } from "./providers/settings.js";
+import {
+  getAirportBookingSlots,
+  getBookingInsights,
+} from "./domain/booking-store.js";
+import { McpToolContractError } from "./mcp/contracts.js";
 import type { AvailabilityRequest, Booking, BookingStatus, Notification } from "./domain/types.js";
-import { hotels, airports, routes, maxBagsPerRequest, maxWeightKgPerRequest } from "./data/mock-data.js";
+import { maxBagsPerRequest, maxWeightKgPerRequest } from "./data/mock-data.js";
+import { getOperationalData } from "./integrations/operations-provider.js";
 import { ExecutionTrace } from "./domain/execution-trace.js";
 import { WorkflowHistoryStore } from "./domain/workflow-history.js";
 
@@ -31,7 +37,7 @@ const workflowHistory = new WorkflowHistoryStore();
 const requestTraces = new WeakMap<import("node:http").IncomingMessage, { trace: ExecutionTrace; persist: boolean }>();
 
 function createRequestTrace(request: import("node:http").IncomingMessage, event: string, persist = true): ExecutionTrace {
-  const trace = new ExecutionTrace(event);
+  const trace = new ExecutionTrace(event, persist ? snapshot => workflowHistory.checkpoint(snapshot) : undefined);
   requestTraces.set(request, { trace, persist });
   return trace;
 }
@@ -138,7 +144,55 @@ async function route(request: import("node:http").IncomingMessage, response: imp
     return sendJson(response, 200, await chatGPTStatus());
   }
   if (method === "POST" && url.pathname === "/api/providers/chatgpt/signout") return sendJson(response, 200, await signOutChatGPT());
-  if (method === "GET" && url.pathname === "/api/reference-data") return sendJson(response, 200, { hotels, airports, routes, limits: { maxBagsPerRequest, maxWeightKgPerRequest } });
+  if (method === "GET" && url.pathname === "/api/reference-data") {
+    const data = await getOperationalData();
+    return sendJson(response, 200, { ...data, limits: { maxBagsPerRequest, maxWeightKgPerRequest } });
+  }
+  if (method === "GET" && url.pathname === "/api/airport-booking-slots") {
+    const { airportCode, serviceDate } = z.object({ airportCode: z.string().regex(/^[a-z]{3}$/i), serviceDate: z.iso.date() }).parse(Object.fromEntries(url.searchParams));
+    const slots = getAirportBookingSlots(airportCode, serviceDate) ?? null;
+    return sendJson(response, 200, { slots });
+  }
+  if (method === "GET" && url.pathname === "/api/booking-insights") {
+    const data = await getOperationalData();
+    const insights = getBookingInsights(new Date(), data.routes);
+    return sendJson(response, 200, { insights });
+  }
+  if (method === "POST" && url.pathname === "/api/physical-slot-reservations") {
+    const input = z.object({ idempotencyKey: z.string().min(8), airportCode: z.string().regex(/^[A-Z]{3}$/), serviceDate: z.iso.date() }).parse(await bodyJson(request));
+    const trace = createRequestTrace(request, "In-person booking quota reservation");
+    trace.add({ handler: "GateCarry UI", action: "Record in-person booking", input, output: "Request accepted for the shared airport/day quota.", forwardedTo: "Booking Service", forwardedInput: input });
+    let result: { reservationId: string; slots: ReturnType<typeof getAirportBookingSlots> };
+    try {
+      result = await mcp.call("record_in_person_booking", input, trace, "Booking Service");
+    } catch (error) {
+      if (error instanceof McpToolContractError && error.result.outcome === "OUTCOME_UNKNOWN") {
+        trace.add({ handler: "GateCarry UI", action: "Return uncertain in-person reservation", input: { idempotencyKey: input.idempotencyKey }, output: error.result, forwardedTo: "Airport slots dashboard" });
+        return sendJson(response, 202, { outcome: "UNKNOWN", idempotencyKey: input.idempotencyKey, message: "The reservation result is uncertain. Check this same operation before recording another booking.", trace: await finishTrace(trace, "In-person slot reservation outcome unknown; reconciliation required.") });
+      }
+      throw error;
+    }
+    trace.add({ handler: "Booking Service", action: "Reserve shared airport request slot", input, output: result, forwardedTo: "Airport slots dashboard", forwardedInput: result });
+    return sendJson(response, 201, { ...result, trace: await finishTrace(trace, "In-person booking slot recorded.") });
+  }
+  const physicalStatusMatch = url.pathname.match(/^\/api\/physical-slot-reservations\/([^/]+)\/status$/);
+  if (method === "GET" && physicalStatusMatch) {
+    const reservationId = decodeURIComponent(physicalStatusMatch[1]);
+    const trace = createRequestTrace(request, "In-person booking quota reconciliation");
+    trace.add({ handler: "GateCarry UI", action: "Check in-person booking result", input: { reservationId }, output: "Checking the original in-person reservation key.", forwardedTo: "MCP Client", forwardedInput: { toolName: "get_in_person_booking_status", arguments: { reservationId } } });
+    const result = await mcp.call("get_in_person_booking_status", { reservationId }, trace, "Booking Service");
+    trace.add({ handler: "Booking Service", action: "Return in-person reservation status", input: { reservationId }, output: result, forwardedTo: "Airport slots dashboard", forwardedInput: result });
+    return sendJson(response, 200, { ...result as object, trace: await finishTrace(trace, "In-person booking reservation status checked.") });
+  }
+  const physicalReservationMatch = url.pathname.match(/^\/api\/physical-slot-reservations\/([^/]+)$/);
+  if (method === "DELETE" && physicalReservationMatch) {
+    const reservationId = decodeURIComponent(physicalReservationMatch[1]);
+    const trace = createRequestTrace(request, "In-person booking quota correction");
+    trace.add({ handler: "GateCarry UI", action: "Remove in-person booking", input: { reservationId }, output: "Removal requested.", forwardedTo: "Booking Service", forwardedInput: { reservationId } });
+    const slots = await mcp.call("cancel_in_person_booking", { reservationId }, trace, "Booking Service");
+    trace.add({ handler: "Booking Service", action: "Release shared airport request slot", input: { reservationId }, output: slots, forwardedTo: "Airport slots dashboard", forwardedInput: slots });
+    return sendJson(response, 200, { slots, trace: await finishTrace(trace, "In-person booking slot removed.") });
+  }
   if (method === "POST" && url.pathname === "/api/chat") {
     const input = z.object({
       message: z.string().min(1).max(4000),
@@ -157,25 +211,40 @@ async function route(request: import("node:http").IncomingMessage, response: imp
     const availability = await availabilityAgent.check(input, trace);
     const policyQuery = `${input.airportCode} Terminal ${input.terminal} ${input.bagCount} bags ${input.totalWeightKg} kg flight buffer cut-off ${availability.reasonCode}`;
     trace.add({ handler: "GateCarry API workflow", action: "Build policy query from trip input and availability output", input: { request: input, availability }, output: { query: policyQuery, limit: 3 }, forwardedTo: "Policy & RAG Agent", forwardedInput: { query: policyQuery, limit: 3 } });
-    const policies = await policyAgent.retrieve(policyQuery, 3, trace);
-    trace.add({ handler: "GateCarry UI", action: "Render availability decision", input: { availability, policies }, output: "Availability card and policy citations shown; no booking created.", forwardedTo: "Browser decision panel", forwardedInput: { availability, policies, trace: "numbered execution steps" } });
+    const policyResult = await policyAgent.retrieve(policyQuery, 3, trace, { airportCode: input.airportCode, asOfDate: input.pickupDate });
+    trace.add({ handler: "GateCarry UI", action: "Render availability decision", input: { availability, policyEvidenceStatus: policyResult.status, policies: policyResult.passages }, output: "Operational availability and separately qualified policy evidence shown; no booking created.", forwardedTo: "Browser decision panel", forwardedInput: { availability, policyEvidenceStatus: policyResult.status, policies: policyResult.passages, trace: "numbered execution steps" } });
     const summary = availability.available ? "Same-day delivery is eligible; no booking was created." : `Same-day delivery is not eligible: ${availability.reasonCode}.`;
-    return sendJson(response, 200, { availability, policies, trace: await finishTrace(trace, summary) });
+    return sendJson(response, 200, { availability, policies: policyResult.passages, policyEvidenceStatus: policyResult.status, trace: await finishTrace(trace, summary) });
   }
   if (method === "POST" && url.pathname === "/api/quote") {
-    const input: AvailabilityRequest = requestSchema.parse(await bodyJson(request));
+    const input = z.object({ idempotencyKey: z.string().min(8), request: requestSchema }).parse(await bodyJson(request));
     const trace = createRequestTrace(request, "Delivery quote request");
-    trace.add({ handler: "Traveler UI", action: "Request a quote", input, output: "Quote requested; no reservation confirmed.", forwardedTo: "Booking & Operations Agent", forwardedInput: input });
-    const quote = await bookingAgent.quote(input, trace);
-    trace.add({ handler: "GateCarry UI", action: "Render quote", input: quote, output: "Traveler may review and explicitly confirm; quote alone is not a booking.", forwardedTo: "Browser quote panel", forwardedInput: quote });
+    trace.add({ handler: "Traveler UI", action: "Request a quote", input, output: "Quote requested; no booking is confirmed.", forwardedTo: "Booking & Operations Agent", forwardedInput: input });
+    const quote = await bookingAgent.quote(input.request, input.idempotencyKey, trace);
+    trace.add({ handler: "GateCarry UI", action: "Render quote result", input: quote, output: "Quote result returned; no booking is confirmed.", forwardedTo: "Browser quote panel", forwardedInput: quote });
+    if (!("available" in quote)) return sendJson(response, 202, { ...quote, trace: await finishTrace(trace, "Quote outcome is unknown; retry only with the same quote ID.") });
     return sendJson(response, 200, { ...quote, trace: await finishTrace(trace, quote.available ? "Delivery quote returned for traveler review; no booking was created." : "Quote could not be offered because eligibility failed.") });
   }
   if (method === "POST" && url.pathname === "/api/bookings") {
     const input = z.object({ quoteId: z.string().min(8), request: requestSchema }).parse(await bodyJson(request));
     const trace = createRequestTrace(request, "Traveler booking confirmation");
     const result = await bookingAgent.confirm(input.quoteId, input.request, trace);
+    if (result.outcome === "UNKNOWN") {
+      trace.add({ handler: "GateCarry UI", action: "Return uncertain booking outcome", input: { idempotencyKey: result.idempotencyKey }, output: result.message, forwardedTo: "Browser booking panel" });
+      return sendJson(response, 202, { ...result, trace: await finishTrace(trace, "Remote booking result is unknown; reconciliation is required.") });
+    }
     trace.add({ handler: "GateCarry UI", action: "Render booking confirmation", input: { bookingId: result.booking.bookingId, status: result.booking.status }, output: "Booking reference and pickup instructions displayed.", forwardedTo: "Browser booking panel", forwardedInput: result.booking });
     return sendJson(response, 201, { ...result, trace: await finishTrace(trace, `Booking confirmed with status ${result.booking.status}.`) });
+  }
+  const operationMatch = url.pathname.match(/^\/api\/booking-operations\/([^/]+)$/);
+  if (method === "GET" && operationMatch) {
+    const idempotencyKey = decodeURIComponent(operationMatch[1]);
+    const trace = createRequestTrace(request, "Booking outcome reconciliation");
+    trace.add({ handler: "GateCarry UI", action: "Check uncertain booking", input: { idempotencyKey }, output: "Looking up the original booking operation; no new booking key will be created.", forwardedTo: "MCP Client", forwardedInput: { toolName: "reconcile_booking_operation", arguments: { idempotencyKey } } });
+    const result = await mcp.call("reconcile_booking_operation", { idempotencyKey }, trace, "Booking Operations Agent");
+    const confirmed = (result as { status?: string }).status === "CONFIRMED";
+    trace.add({ handler: "GateCarry UI", action: "Render reconciled booking outcome", input: result, output: confirmed ? "Original booking confirmed." : "Booking remains unresolved; check again later.", forwardedTo: "Browser booking panel", forwardedInput: result });
+    return sendJson(response, confirmed ? 200 : 202, { ...result as object, trace: await finishTrace(trace, confirmed ? "Original booking confirmed." : "Remote booking outcome remains unresolved.") });
   }
   if (method === "GET" && url.pathname === "/api/bookings") {
     const recordHistory = url.searchParams.get("record") !== "0";
@@ -199,17 +268,46 @@ async function route(request: import("node:http").IncomingMessage, response: imp
     const input = z.object({ status: z.enum(["PICKUP_SCHEDULED", "PICKED_UP", "IN_TRANSIT", "DELIVERED", "DELAYED", "CANCELLED"]), note: z.string().min(1).max(300) }).parse(await bodyJson(request));
     const bookingId = decodeURIComponent(statusMatch[1]); const trace = createRequestTrace(request, "Tracking status update");
     trace.add({ handler: "GateCarry UI", action: "Submit status change", input: { bookingId, status: input.status, note: input.note }, output: "Status transition requested.", forwardedTo: "Tracking & Customer Care Agent", forwardedInput: { bookingId, status: input.status, note: input.note } });
-    const booking = await trackingAgent.advance(bookingId, input.status as BookingStatus, input.note, trace);
+    let booking: Booking;
+    try {
+      booking = await trackingAgent.advance(bookingId, input.status as BookingStatus, input.note, trace);
+    } catch (error) {
+      if (!(error instanceof McpToolContractError) || error.result.outcome !== "OUTCOME_UNKNOWN") throw error;
+      const current = await trackingAgent.status(bookingId, trace);
+      if (current.status === input.status) booking = current;
+      else {
+        trace.add({ handler: "GateCarry UI", action: "Return uncertain tracking outcome", input: { bookingId, requestedStatus: input.status, operationId: error.result.operationId }, output: "The gateway update may have completed. Check or retry the same booking/status operation.", forwardedTo: "Browser tracking panel" });
+        return sendJson(response, 202, { outcome: "UNKNOWN", operationId: error.result.operationId, bookingId, status: input.status, message: "Tracking status result is uncertain. Check the booking status before retrying.", trace: await finishTrace(trace, "Tracking update outcome unknown; reconciliation required.") });
+      }
+    }
     trace.add({ handler: "GateCarry UI", action: "Render updated tracking history", input: booking, output: "Updated status history displayed.", forwardedTo: "Browser bookings panel", forwardedInput: booking });
     return sendJson(response, 200, { booking, trace: await finishTrace(trace, `Booking status updated to ${booking.status}.`) });
   }
   if (method === "POST" && url.pathname === "/api/notifications") {
-    const input = z.object({ bookingId: z.string(), message: z.string().min(1).max(500) }).parse(await bodyJson(request));
+    const input = z.object({ idempotencyKey: z.string().min(8), bookingId: z.string(), message: z.string().min(1).max(500) }).parse(await bodyJson(request));
     const trace = createRequestTrace(request, "Booking notification request");
     trace.add({ handler: "GateCarry UI", action: "Queue notification", input, output: "Notification request accepted for the mock outbox/gateway.", forwardedTo: "Tracking & Customer Care Agent", forwardedInput: input });
-    const notification = await trackingAgent.notify(input.bookingId, input.message, trace);
+    let notification: Notification;
+    try {
+      notification = await trackingAgent.notify(input.bookingId, input.message, input.idempotencyKey, trace);
+    } catch (error) {
+      if (error instanceof McpToolContractError && error.result.outcome === "OUTCOME_UNKNOWN") {
+        trace.add({ handler: "GateCarry UI", action: "Return uncertain notification enqueue", input: { idempotencyKey: input.idempotencyKey }, output: error.result, forwardedTo: "Notification outbox" });
+        return sendJson(response, 202, { outcome: "UNKNOWN", idempotencyKey: input.idempotencyKey, message: "Notification queue result is uncertain. Check the same idempotency key before retrying.", trace: await finishTrace(trace, "Notification enqueue outcome unknown; reconcile before retrying.") });
+      }
+      throw error;
+    }
     trace.add({ handler: "GateCarry UI", action: "Render queued notification", input: notification, output: "Notification appears in the local outbox.", forwardedTo: "Browser operations panel", forwardedInput: notification });
     return sendJson(response, 201, { notification, trace: await finishTrace(trace, "Booking notification queued.") });
+  }
+  const notificationOperationMatch = url.pathname.match(/^\/api\/notification-operations\/([^/]+)$/);
+  if (method === "GET" && notificationOperationMatch) {
+    const idempotencyKey = decodeURIComponent(notificationOperationMatch[1]);
+    const trace = createRequestTrace(request, "Notification enqueue reconciliation");
+    trace.add({ handler: "GateCarry UI", action: "Check notification enqueue", input: { idempotencyKey }, output: "Reading the existing notification outbox operation.", forwardedTo: "MCP Client", forwardedInput: { toolName: "get_notification_operation", arguments: { idempotencyKey } } });
+    const result = await mcp.call("get_notification_operation", { idempotencyKey }, trace, "Tracking & Customer Care Agent");
+    trace.add({ handler: "Notification Outbox", action: "Return notification operation status", input: { idempotencyKey }, output: result, forwardedTo: "Browser operations panel", forwardedInput: result });
+    return sendJson(response, 200, { ...result as object, trace: await finishTrace(trace, "Notification operation status checked.") });
   }
   if (method === "GET" && url.pathname === "/api/notifications") {
     const recordHistory = url.searchParams.get("record") !== "0";
@@ -237,16 +335,27 @@ async function route(request: import("node:http").IncomingMessage, response: imp
 const server = createServer((request, response) => {
   route(request, response).catch(async error => {
     const message = error instanceof z.ZodError ? error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; ") : error instanceof Error ? error.message : "Request failed.";
-    const status = error instanceof z.ZodError ? 400 : /not found/i.test(message) ? 404 : 502;
+    const contractError = error instanceof McpToolContractError ? error.result : undefined;
+    const bookingConflict = /^Booking rejected: (AIRPORT_DAILY_LIMIT_REACHED|CAPACITY_UNAVAILABLE)\./.test(message);
+    const status = contractError?.outcome === "OUTCOME_UNKNOWN" ? 202
+      : contractError?.outcome === "BUSINESS_REJECTION" ? contractError.error?.code === "INPUT_VALIDATION_FAILED" ? 400 : 409
+      : contractError?.outcome === "TEMPORARY_FAILURE" ? 503
+      : error instanceof z.ZodError ? 400
+      : bookingConflict || message === "AIRPORT_DAILY_LIMIT_REACHED" ? 409
+      : /not found|unsupported/i.test(message) ? 404 : 502;
     const context = requestTraces.get(request);
     if (context) {
       context.trace.add({ handler: "GateCarry HTTP API", action: "Return failed event", status: "failed", input: { method: request.method, path: new URL(request.url ?? "/", "http://localhost").pathname }, output: { status, error: message }, forwardedTo: "Browser error panel", forwardedInput: { error: message, trace: "numbered failure details" } });
       const trace = await finishTrace(context.trace, `Request failed: ${message}`, "FAILED", context.persist);
-      sendJson(response, status, { error: message, trace });
+      sendJson(response, status, contractError
+        ? { outcome: contractError.outcome, operationId: contractError.operationId, effect: contractError.effect, retryPolicy: contractError.retryPolicy, dataVersion: contractError.dataVersion, error: contractError.error, trace }
+        : { error: message, trace });
       console.error(JSON.stringify({ event: "http.request.failed", method: request.method, path: new URL(request.url ?? "/", "http://localhost").pathname, status, errorType: error instanceof Error ? error.name : "UnknownError" }));
       return;
     }
-    sendJson(response, status, { error: message });
+    sendJson(response, status, contractError
+      ? { outcome: contractError.outcome, operationId: contractError.operationId, effect: contractError.effect, retryPolicy: contractError.retryPolicy, dataVersion: contractError.dataVersion, error: contractError.error }
+      : { error: message });
     console.error(JSON.stringify({ event: "http.request.failed", method: request.method, path: new URL(request.url ?? "/", "http://localhost").pathname, status, errorType: error instanceof Error ? error.name : "UnknownError" }));
   });
 });

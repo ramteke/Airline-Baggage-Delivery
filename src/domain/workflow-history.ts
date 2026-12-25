@@ -33,6 +33,27 @@ function runFromRow(value: unknown): ExecutionTraceSnapshot {
 }
 
 export class WorkflowHistoryStore {
+  checkpoint(run: ExecutionTraceSnapshot): void {
+    withTransaction(() => {
+      db.prepare(`INSERT INTO workflow_runs(run_id, event, started_at, completed_at, status, summary, step_count)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET completed_at=excluded.completed_at,
+          status=excluded.status, summary=excluded.summary, step_count=excluded.step_count`)
+        .run(run.runId, run.event, run.startedAt, run.completedAt, run.status, run.summary, run.stepCount);
+      const step = run.steps.at(-1);
+      if (!step) return;
+      db.prepare(`INSERT OR REPLACE INTO workflow_events(
+        run_id, sequence, occurred_at, stage, event_type, status, component_type, actor, recipient,
+        recorded_by, summary, input_json, output_json, forwarded_input_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(run.runId, step.number, step.timestamp, step.stage, step.type, step.status.toUpperCase(),
+          step.category, step.handler, step.forwardedTo ?? null, step.recordedBy, step.action,
+          step.input === undefined ? null : JSON.stringify(step.input),
+          step.output === undefined ? null : JSON.stringify(step.output),
+          step.forwardedInput === undefined ? null : JSON.stringify(step.forwardedInput));
+    });
+  }
+
   async save(run: ExecutionTraceSnapshot): Promise<void> {
     withTransaction(() => {
       db.prepare(`INSERT INTO workflow_runs(run_id, event, started_at, completed_at, status, summary, step_count)

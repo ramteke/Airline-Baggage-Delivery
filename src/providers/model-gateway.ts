@@ -2,6 +2,7 @@ import { Agent, OpenAIChatCompletionsModel, Runner, setTracingDisabled } from "@
 import OpenAI from "openai";
 import { z } from "zod/v4";
 import { tokyoNowParts } from "../domain/availability.js";
+import type { OperationalData } from "../domain/types.js";
 import { readModelSettings, updateModelSettings, validateOllamaUrl } from "./settings.js";
 import { chatGPTAccessToken, listChatGPTModels } from "./chatgpt-auth.js";
 import type { ExecutionTrace } from "../domain/execution-trace.js";
@@ -19,12 +20,13 @@ export const TripExtractionSchema = z.object({
 });
 export type TripExtraction = z.infer<typeof TripExtractionSchema>;
 
-const instructions = `You are GateCarry's Request & Trip Agent. Extract only facts explicitly stated by the traveler. Never guess hotel, airport, terminal, date, flight time, pickup time, arrival deadline, bag count, or weight. Normalize Haneda/HND to HND and Narita/NRT to NRT. For "two 18 kg bags", set bagCount to 2 and bagWeightKg to 36 (total weight). Resolve today/tomorrow against the current Asia/Tokyo date provided in the user message. Distinguish hotel pickup time, requested airport arrival time, and flight departure time. If the traveler says "from the hotel at 8 AM for delivery at 3 PM at the airport", extract pickupTime 08:00 and arrivalDeadlineTime 15:00; do not treat either as flightTime unless a flight departure is explicitly mentioned. Return all fields, using null for missing values. Do not decide service availability, invent capacity, promise delivery, or create a booking.`;
-const jsonSchema = {
+const instructions = `You are GateCarry's Request & Trip Agent. Extract only facts explicitly stated by the traveler. Never guess hotel, airport, terminal, date, flight time, pickup time, arrival deadline, bag count, or weight. Use only airport codes and names in the operational catalog supplied with this request; normalize a stated airport name to its listed code. For "two 18 kg bags", set bagCount to 2 and bagWeightKg to 36 (total weight). Resolve today/tomorrow against the current Asia/Tokyo date provided in the user message. Distinguish hotel pickup time, requested airport arrival time, and flight departure time. If the traveler says "from the hotel at 8 AM for delivery at 3 PM at the airport", extract pickupTime 08:00 and arrivalDeadlineTime 15:00; do not treat either as flightTime unless a flight departure is explicitly mentioned. Return all fields, using null for missing values. Do not decide service availability, invent capacity, promise delivery, or create a booking.`;
+function extractionSchema(operationalData: OperationalData) {
+  return {
   type: "object", additionalProperties: false,
   properties: {
     hotelName: { type: ["string", "null"] },
-    airportCode: { type: ["string", "null"], enum: ["HND", "NRT", null] },
+    airportCode: { type: ["string", "null"], enum: [...operationalData.airports.map(airport => airport.code), null] },
     terminal: { type: ["string", "null"] },
     pickupDate: { type: ["string", "null"] },
     flightTime: { type: ["string", "null"] },
@@ -34,7 +36,8 @@ const jsonSchema = {
     bagWeightKg: { type: ["number", "null"] }
   },
   required: ["hotelName", "airportCode", "terminal", "pickupDate", "flightTime", "pickupTime", "arrivalDeadlineTime", "bagCount", "bagWeightKg"]
-};
+  };
+}
 
 export async function ollamaModels(baseUrl?: string): Promise<{ id: string; name: string }[]> {
   const settings = await readModelSettings();
@@ -59,9 +62,11 @@ export async function ollamaStatus() {
   } catch (error) { return { connected: false, modelAvailable: false, models: [], issue: error instanceof Error ? error.message : "Ollama connection failed." }; }
 }
 
-export async function extractTrip(message: string, trace?: ExecutionTrace): Promise<TripExtraction> {
+export async function extractTrip(message: string, operationalData: OperationalData, trace?: ExecutionTrace): Promise<TripExtraction> {
   const settings = await readModelSettings();
-  const prompt = `Current date in Asia/Tokyo: ${tokyoNowParts().date}. Traveler message: ${message}`;
+  const airportCatalog = operationalData.airports.map(airport => `${airport.code} (${airport.name})`).join(", ");
+  const hotelCatalog = operationalData.hotels.map(hotel => hotel.name).join(", ");
+  const prompt = `Current date in Asia/Tokyo: ${tokyoNowParts().date}. Operational airports: ${airportCatalog}. Supported hotels: ${hotelCatalog}. Traveler message: ${message}`;
   const selectedModel = settings.provider === "chatgpt" ? settings.chatgptModel : settings.ollamaModel;
   trace?.add({ handler: "Model Provider Settings", action: "Select trip-extraction provider", input: { provider: settings.provider, model: selectedModel, currentUserMessage: message }, output: "Provider selection loaded from local settings; only the current message and extraction instructions go to inference.", forwardedTo: "Request & Trip Agent / selected provider adapter", forwardedInput: { provider: settings.provider, model: selectedModel, userInput: prompt } });
   if (settings.provider === "ollama") {
@@ -96,7 +101,7 @@ export async function extractTrip(message: string, trace?: ExecutionTrace): Prom
     trace?.add({ handler: "ChatGPT Models API", action: "Discover account-visible models", input: { endpoint: "GET /v1/models" }, output: choices, forwardedTo: "Model Provider Settings", forwardedInput: { selectedModel: modelName } });
   }
   const client = new OpenAI({ apiKey: accessToken, baseURL: "https://api.openai.com/v1", maxRetries: 0 });
-  const modelInput = { model: modelName, instructions, input: [{ role: "user" as const, content: prompt }], text: { format: { type: "json_schema" as const, name: "trip_extraction", strict: true, schema: jsonSchema } }, store: false as const, stream: true as const };
+  const modelInput = { model: modelName, instructions, input: [{ role: "user" as const, content: prompt }], text: { format: { type: "json_schema" as const, name: "trip_extraction", strict: true, schema: extractionSchema(operationalData) } }, store: false as const, stream: true as const };
   trace?.add({ handler: "OpenAI Responses API Adapter", action: "Submit structured extraction request", input: { ...modelInput, authorization: "Bearer [redacted]" }, output: "POST /v1/responses sent with store=false and stream=true.", forwardedTo: "ChatGPT Model", forwardedInput: modelInput });
   const stream = await client.responses.create(modelInput);
   let output = ""; let completed = false;

@@ -21,7 +21,7 @@
 .trip-prompt-dialog{width:min(620px,calc(100vw - 28px))}
 .trip-prompt-input{display:block;width:100%;min-height:115px;resize:vertical;padding:11px;border:1px solid #dfe7df;border-radius:8px;background:#fff;color:var(--ink);font:11px/1.6 'DM Sans',sans-serif;outline:none}
 .trip-prompt-input:focus{border-color:#8aa990;box-shadow:0 0 0 3px #eaf2e8}
-.prompt-response{min-height:16px;margin:7px 0;color:#6d7c71;font-size:9px;line-height:1.5}
+.prompt-response{min-height:16px;margin:7px 0;color:#6d7c71;font-size:9px;line-height:1.5;white-space:pre-line}
 .prompt-response.error{color:#a5533c}
 .trip-prompt-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
 @media(max-width:540px){.trip-prompt-actions{flex-direction:column-reverse}.trip-prompt-actions .button{width:100%}}

@@ -49,7 +49,23 @@ export type AvailabilityResult = {
   flightDeparture: string;
 };
 
-export type PolicyChunk = { source: string; policyVersion: string; section: string; airportOrServiceArea: string; effectiveDate: string; accessClassification: string; text: string; score: number };
+export type PolicyChunk = {
+  source: string;
+  policyVersion: string;
+  section: string;
+  airportOrServiceArea: string;
+  airportCodes: string[];
+  effectiveDate: string;
+  effectiveUntil: string;
+  accessClassification: string;
+  text: string;
+  score: number;
+};
+export type PolicySearchResult = {
+  status: "SUFFICIENT" | "INSUFFICIENT_EVIDENCE" | "CONTRADICTORY";
+  reason?: string;
+  passages: PolicyChunk[];
+};
 export type BookingStatus = "BOOKED" | "PICKUP_SCHEDULED" | "PICKED_UP" | "IN_TRANSIT" | "DELIVERED" | "DELAYED" | "CANCELLED";
 export type Booking = {
   bookingId: string;
@@ -62,5 +78,5 @@ export type Booking = {
   pickupInstructions: string;
 };
 export type DeliveryQuote = { quoteId: string; createdAt: string; expiresAt: string; request: AvailabilityRequest; amount: number; currency: string; perBag: number; confirmationToken?: string; bookingId?: string };
-export type Notification = { id: string; bookingId: string; message: string; createdAt: string; status: "QUEUED" };
+export type Notification = { id: string; bookingId: string; message: string; createdAt: string; status: "PENDING_BOOKING" | "QUEUED" | "SENT" | "FAILED" };
 export type OperationalData = { hotels: Hotel[]; airports: Airport[]; routes: Route[] };

@@ -1,5 +1,17 @@
 const $ = selector => document.querySelector(selector);
-const state = { request: null, quote: null, reference: null, deliveries: [], lastTrace: null, tripDraft: null };
+const state = {
+  request: null,
+  quote: null,
+  reference: null,
+  deliveries: [],
+  lastTrace: null,
+  tripDraft: null,
+  quoteOperationId: null,
+  pendingBookingKey: localStorage.getItem("gatecarry.pendingBookingKey")
+};
+let slotRequestId = 0;
+let slotSelection = "";
+let insightsRequestId = 0;
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[char]);
@@ -12,8 +24,239 @@ function tokyoDate() {
 async function api(url, options = {}) {
   const response = await fetch(url, { ...options, headers: { "content-type": "application/json", ...(options.headers || {}) } });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error || `Request failed (${response.status}).`);
+  if (!response.ok) {
+    const error = new Error(body.error || `Request failed (${response.status}).`);
+    error.status = response.status;
+    error.trace = body.trace;
+    throw error;
+  }
   return body;
+}
+
+function physicalOperationStorageKey(airportCode, serviceDate) {
+  return `gatecarry.physical-operation.${airportCode}.${serviceDate}`;
+}
+
+async function refreshAirportBookingSlots() {
+  const airportCode = $("#airportCode").value;
+  const serviceDate = $("#pickupDate").value;
+  const counter = $("#airport-booking-slots");
+  const selection = `${airportCode}/${serviceDate}`;
+  const requestId = ++slotRequestId;
+  if (slotSelection !== selection) counter.hidden = true;
+  slotSelection = selection;
+  if (!airportCode || !serviceDate) return;
+
+  try {
+    const params = new URLSearchParams({ airportCode, serviceDate });
+    const { slots } = await api(`/api/airport-booking-slots?${params}`);
+    if (requestId !== slotRequestId) return;
+    counter.hidden = !slots;
+    if (slots) counter.textContent = `${slots.airportCode}: ${slots.remaining} of ${slots.limit} daily booking slots left.`;
+  } catch {
+    if (requestId === slotRequestId) counter.hidden = true;
+  }
+}
+
+function insightDayHeading(serviceDate, index) {
+  const date = escapeHtml(serviceDate);
+  return `${index === 0 ? "Today" : "Tomorrow"} <time datetime="${date}">${date}</time>`;
+}
+
+function renderBookingInsights({ serviceDates, airports, revenue }) {
+  const days = serviceDates.map((date, index) => `<th scope="col">${insightDayHeading(date, index)}</th>`).join("");
+  const airportRows = airports.map(airport => {
+    const routeStatus = airport.routeConfigured ? "" : '<span class="route-status">No courier route configured</span>';
+    const counts = airport.days.map(day => {
+      const disabled = day.remaining === 0;
+      return `<td><strong>${escapeHtml(day.remaining)}</strong> of ${escapeHtml(airport.limit)} left
+        <span class="route-status">${escapeHtml(day.physicalConfirmed)} in-person bookings</span>
+        <button type="button" class="counter-booking-button" data-airport-code="${escapeHtml(airport.airportCode)}" data-service-date="${escapeHtml(day.serviceDate)}" ${disabled ? "disabled" : ""}>Record in-person booking</button>
+      </td>`;
+    }).join("");
+    return `<tr><th scope="row">${escapeHtml(airport.airportName)} (${escapeHtml(airport.airportCode)})${routeStatus}</th>${counts}</tr>`;
+  }).join("");
+  $("#airport-slots-panel").innerHTML = `
+    <p class="booking-insights-note">Daily booking quota in Japan time. Open quota does not confirm that an online courier route is configured.</p>
+    <table class="airport-slots-table" aria-label="Remaining booking slots by airport and date">
+      <thead><tr><th scope="col">Airport</th>${days}</tr></thead>
+      <tbody>${airportRows}</tbody>
+    </table>`;
+  document.querySelectorAll(".counter-booking-button").forEach(button => {
+    button.addEventListener("click", () => recordInPersonBooking(button));
+  });
+
+  const cards = revenue.map((day, index) => {
+    const totals = day.totals.length ? day.totals : [{ currency: "JPY", amount: 0 }];
+    const amounts = totals.map(({ currency, amount }) => {
+      const formatted = new Intl.NumberFormat("en-US", { style: "currency", currency }).format(amount);
+      return `<strong>${escapeHtml(formatted)}</strong>`;
+    }).join("");
+    return `<article class="booking-revenue-day">
+      <h3>${insightDayHeading(day.serviceDate, index)}</h3>
+      ${amounts}
+      <p>${escapeHtml(day.bookingCount)} ${day.bookingCount === 1 ? "booking" : "bookings"}</p>
+    </article>`;
+  }).join("");
+  $("#daily-revenue-panel").innerHTML = `
+    <p class="booking-insights-note">Booked value by service date in Japan time, excluding cancellations. In-person quota entries have no price record and aren't included. Payments are not tracked.</p>
+    <div class="booking-revenue-grid">${cards}</div>`;
+}
+
+async function recordInPersonBooking(button) {
+  const airportCode = button.dataset.airportCode;
+  const serviceDate = button.dataset.serviceDate;
+  const storageKey = physicalOperationStorageKey(airportCode, serviceDate);
+  const idempotencyKey = button.dataset.operationId || localStorage.getItem(storageKey) || crypto.randomUUID();
+  localStorage.setItem(storageKey, idempotencyKey);
+  button.dataset.operationId = idempotencyKey;
+  button.disabled = true;
+  try {
+    const result = await api("/api/physical-slot-reservations", {
+      method: "POST",
+      body: JSON.stringify({ idempotencyKey, airportCode, serviceDate })
+    });
+    showRequestTrace(result.trace);
+    if (result.outcome === "UNKNOWN") {
+      showPhysicalSlotPending(`${airportCode} in-person booking`, airportCode, serviceDate, idempotencyKey);
+      await refreshBookingInsights();
+      return;
+    }
+    localStorage.removeItem(storageKey);
+    showPhysicalSlotAction(`${airportCode} in-person booking recorded. `, result.reservationId);
+    await refreshBookingInsights();
+    await refreshAirportBookingSlots();
+  } catch (error) {
+    if (error.status === 409 || error.status === 404) localStorage.removeItem(storageKey);
+    await refreshBookingInsights();
+    showBookingInsightsMessage(error.message);
+  }
+}
+
+async function undoInPersonBooking(reservationId) {
+  try {
+    let result = await api(`/api/physical-slot-reservations/${encodeURIComponent(reservationId)}`, { method: "DELETE" });
+    if (result.outcome === "OUTCOME_UNKNOWN") {
+      const status = await api(`/api/physical-slot-reservations/${encodeURIComponent(reservationId)}/status`);
+      if (status.status === "CONFIRMED") {
+        showPhysicalSlotAction("Slot is still reserved. ", reservationId);
+        return;
+      }
+      result = { trace: status.trace };
+    }
+    showRequestTrace(result.trace);
+    showBookingInsightsMessage("In-person booking removed; its slot is available again.");
+    await refreshBookingInsights();
+    await refreshAirportBookingSlots();
+  } catch (error) {
+    showBookingInsightsMessage(error.message);
+  }
+}
+
+function showBookingInsightsMessage(message) {
+  const status = $("#booking-insights-status");
+  status.replaceChildren(document.createTextNode(message));
+  status.hidden = false;
+}
+
+function showPhysicalSlotAction(message, reservationId) {
+  const status = $("#booking-insights-status");
+  const undo = document.createElement("button");
+  undo.type = "button";
+  undo.className = "counter-undo-button";
+  undo.textContent = "Undo";
+  undo.addEventListener("click", () => undoInPersonBooking(reservationId), { once: true });
+  status.replaceChildren(document.createTextNode(message), undo);
+  status.hidden = false;
+}
+
+function showPhysicalSlotPending(label, airportCode, serviceDate, idempotencyKey) {
+  const status = $("#booking-insights-status");
+  const check = document.createElement("button");
+  check.type = "button";
+  check.className = "counter-undo-button";
+  check.textContent = "Check status";
+  check.addEventListener("click", () => checkInPersonBooking(label, airportCode, serviceDate, idempotencyKey), { once: true });
+  status.replaceChildren(document.createTextNode(`${label} result is uncertain. `), check);
+  status.hidden = false;
+}
+
+async function checkInPersonBooking(label, airportCode, serviceDate, idempotencyKey) {
+  try {
+    const result = await api(`/api/physical-slot-reservations/${encodeURIComponent(idempotencyKey)}/status`);
+    showRequestTrace(result.trace);
+    if (result.status === "CONFIRMED") {
+      localStorage.removeItem(physicalOperationStorageKey(airportCode, serviceDate));
+      showPhysicalSlotAction(`${label} recorded. `, idempotencyKey);
+      await refreshBookingInsights();
+      await refreshAirportBookingSlots();
+      return;
+    }
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "counter-undo-button";
+    retry.textContent = "Retry same operation";
+    retry.addEventListener("click", () => {
+      const button = document.createElement("button");
+      button.dataset.airportCode = airportCode;
+      button.dataset.serviceDate = serviceDate;
+      button.dataset.operationId = idempotencyKey;
+      void recordInPersonBooking(button);
+    }, { once: true });
+    const status = $("#booking-insights-status");
+    status.replaceChildren(document.createTextNode("No reservation was found for that operation. "), retry);
+    status.hidden = false;
+  } catch (error) {
+    showBookingInsightsMessage(error.message);
+  }
+}
+
+async function refreshBookingInsights() {
+  const requestId = ++insightsRequestId;
+  const status = $("#booking-insights-status");
+  let message = "";
+  try {
+    const { insights } = await api("/api/booking-insights");
+    if (requestId !== insightsRequestId) return;
+    if (insights) renderBookingInsights(insights);
+    else message = "Booking data isn't available from the operations gateway.";
+  } catch {
+    if (requestId !== insightsRequestId) return;
+    message = "Could not load booking data. It will refresh automatically.";
+  }
+  if (message) showBookingInsightsMessage(message);
+  else if (!status.querySelector(".counter-undo-button")) status.hidden = true;
+  if (message) {
+    $("#airport-slots-panel").replaceChildren();
+    $("#daily-revenue-panel").replaceChildren();
+  }
+}
+
+function bindBookingTabs() {
+  const tabs = [...document.querySelectorAll("#booking-insights [role='tab']")];
+  for (const [index, tab] of tabs.entries()) {
+    tab.addEventListener("click", () => {
+      for (const candidate of tabs) {
+        const selected = candidate === tab;
+        candidate.setAttribute("aria-selected", String(selected));
+        candidate.tabIndex = selected ? 0 : -1;
+        document.getElementById(candidate.getAttribute("aria-controls")).hidden = !selected;
+      }
+    });
+    tab.addEventListener("keydown", event => {
+      let next;
+      switch (event.key) {
+        case "ArrowLeft": next = (index - 1 + tabs.length) % tabs.length; break;
+        case "ArrowRight": next = (index + 1) % tabs.length; break;
+        case "Home": next = 0; break;
+        case "End": next = tabs.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      tabs[next].focus();
+      tabs[next].click();
+    });
+  }
 }
 
 function showNotice(message, isError = false) {
@@ -113,18 +356,20 @@ function fillRequest(request) {
   if (request.arrivalDeadlineTime) $("#arrivalDeadlineTime").value = request.arrivalDeadlineTime;
   if (request.bagCount) $("#bagCount").value = request.bagCount;
   if (request.totalWeightKg) $("#weight").value = request.totalWeightKg;
+  void refreshAirportBookingSlots();
 }
 
 function resetBookStep() {
   state.request = null;
   state.quote = null;
+  state.quoteOperationId = null;
   $("#check-state").textContent = "Ready";
   $("#step-book").classList.add("is-locked");
   $("#book-state").textContent = "Waiting for availability";
   $("#book-content").innerHTML = `<p class="step-placeholder">A booking option appears here only after the route is confirmed available.</p>`;
 }
 
-function renderAvailability(result, request) {
+function renderAvailability(result, request, policyEvidenceStatus, policies = []) {
   state.request = request;
   state.quote = null;
   $("#check-state").textContent = result.available ? "Available" : "Not available";
@@ -138,8 +383,22 @@ function renderAvailability(result, request) {
   $("#book-state").textContent = "Available to book";
   const pickup = result.pickupWindow ? `${new Date(result.pickupWindow.start).toLocaleTimeString("en-US", { timeZone: "Asia/Tokyo", hour: "numeric", minute: "2-digit" })}–${new Date(result.pickupWindow.end).toLocaleTimeString("en-US", { timeZone: "Asia/Tokyo", hour: "numeric", minute: "2-digit" })}` : "Not provided";
   const arrival = result.estimatedArrival ? new Date(result.estimatedArrival).toLocaleTimeString("en-US", { timeZone: "Asia/Tokyo", hour: "numeric", minute: "2-digit" }) : "Not provided";
-  $("#book-content").innerHTML = `<div class="availability-result available"><span class="reason-tag">${escapeHtml(result.reasonCode)}</span><h3>Delivery is available</h3><div class="result-facts"><div>Hotel pickup<strong>${escapeHtml(pickup)} Japan time</strong></div><div>Airport arrival<strong>${escapeHtml(arrival)} Japan time</strong></div><div>Bags<strong>${escapeHtml(request.bagCount)} · ${escapeHtml(request.totalWeightKg)} kg</strong></div><div>Destination<strong>${escapeHtml(request.airportCode)} Terminal ${escapeHtml(request.terminal)}</strong></div></div><button id="get-quote" class="button primary">Review quote <span>→</span></button></div>`;
+  const courierCapacity = Number.isInteger(result.capacityRemaining) ? `<div>Courier capacity at check<strong>${escapeHtml(result.capacityRemaining)} bags left</strong></div>` : "";
+  const policyEvidence = renderPolicyEvidence(policyEvidenceStatus, policies);
+  $("#book-content").innerHTML = `<div class="availability-result available"><span class="reason-tag">${escapeHtml(result.reasonCode)}</span><h3>Delivery is available</h3><div class="result-facts"><div>Hotel pickup<strong>${escapeHtml(pickup)} Japan time</strong></div><div>Airport arrival<strong>${escapeHtml(arrival)} Japan time</strong></div><div>Bags<strong>${escapeHtml(request.bagCount)} · ${escapeHtml(request.totalWeightKg)} kg</strong></div><div>Destination<strong>${escapeHtml(request.airportCode)} Terminal ${escapeHtml(request.terminal)}</strong></div>${courierCapacity}</div>${policyEvidence}<button id="get-quote" class="button primary">Review quote <span>→</span></button></div>`;
   $("#get-quote").addEventListener("click", getQuote);
+}
+
+function renderPolicyEvidence(status, passages) {
+  if (!status) return "";
+  if (status === "CONTRADICTORY" && passages.length) {
+    return `<p class="policy-evidence-note"><strong>Policy evidence conflicts.</strong> Availability is still determined by the operational tool.</p><details class="policy-evidence"><summary>Review conflicting policy passages (${escapeHtml(passages.length)})</summary>${passages.map(item => `<article><h4>${escapeHtml(item.section)}</h4><p>${escapeHtml(item.text)}</p><small>${escapeHtml(item.source)} · version ${escapeHtml(item.policyVersion)} · effective ${escapeHtml(item.effectiveDate)}</small></article>`).join("")}</details>`;
+  }
+  if (status !== "SUFFICIENT") {
+    const description = status === "CONTRADICTORY" ? "Applicable policy sources conflict; the operational availability result is separate." : "No sufficiently strong applicable passage was found; the operational availability result is separate.";
+    return `<p class="policy-evidence-note"><strong>Policy evidence: ${escapeHtml(status.toLowerCase().replaceAll("_", " "))}.</strong> ${escapeHtml(description)}</p>`;
+  }
+  return `<details class="policy-evidence"><summary>Supporting policy passages (${escapeHtml(passages.length)})</summary>${passages.map(item => `<article><h4>${escapeHtml(item.section)}</h4><p>${escapeHtml(item.text)}</p><small>${escapeHtml(item.source)} · version ${escapeHtml(item.policyVersion)} · effective ${escapeHtml(item.effectiveDate)}</small></article>`).join("")}</details>`;
 }
 
 async function checkAvailability(event) {
@@ -155,7 +414,7 @@ async function checkAvailability(event) {
   try {
     const result = await api("/api/availability", { method: "POST", body: JSON.stringify(request) });
     showRequestTrace(result.trace);
-    renderAvailability(result.availability, request);
+    renderAvailability(result.availability, request, result.policyEvidenceStatus, result.policies);
     $("#step-book").scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (error) {
     showRequestTrace(error.trace);
@@ -195,7 +454,7 @@ async function submitTripPrompt() {
     if (result.availability && result.request) {
       state.tripDraft = null;
       fillRequest(result.request);
-      renderAvailability(result.availability, result.request);
+      renderAvailability(result.availability, result.request, result.policyEvidenceStatus, result.policies);
       status.textContent = result.modelNotice || "Trip details filled from your request; availability was checked.";
       $("#trip-prompt-dialog").close();
       $("#step-book").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -214,13 +473,20 @@ async function submitTripPrompt() {
 
 async function getQuote() {
   if (!state.request) return;
+  state.quoteOperationId ||= crypto.randomUUID();
   clearRequestTrace();
-  const button = $("#get-quote");
-  button.disabled = true;
+  const button = $("#get-quote") || $("#check-quote-status");
+  if (button) button.disabled = true;
   $("#book-state").textContent = "Checking quote…";
   try {
-    const quote = await api("/api/quote", { method: "POST", body: JSON.stringify(state.request) });
+    const quote = await api("/api/quote", { method: "POST", body: JSON.stringify({ idempotencyKey: state.quoteOperationId, request: state.request }) });
     showRequestTrace(quote.trace);
+    if (quote.outcome === "UNKNOWN") {
+      $("#book-state").textContent = "Quote result pending";
+      $("#book-content").innerHTML = `<div class="availability-result unavailable"><h3>We are checking the original quote request</h3><p>${escapeHtml(quote.message)}</p><button id="check-quote-status" class="button primary" type="button">Check quote status</button></div>`;
+      $("#check-quote-status").addEventListener("click", getQuote);
+      return;
+    }
     if (!quote.available) {
       state.quote = null;
       $("#book-state").textContent = "No longer available";
@@ -233,7 +499,7 @@ async function getQuote() {
     $("#book-delivery").addEventListener("click", bookDelivery);
   } catch (error) {
     showRequestTrace(error.trace);
-    button.disabled = false;
+    if (button) button.disabled = false;
     $("#book-state").textContent = "Quote failed";
     showNotice(error.message, true);
   }
@@ -248,6 +514,15 @@ async function bookDelivery() {
   try {
     const result = await api("/api/bookings", { method: "POST", body: JSON.stringify({ quoteId: state.quote.quoteId, request: state.request }) });
     showRequestTrace(result.trace);
+    if (result.outcome === "UNKNOWN") {
+      state.pendingBookingKey = result.idempotencyKey;
+      localStorage.setItem("gatecarry.pendingBookingKey", state.pendingBookingKey);
+      $("#book-state").textContent = "Confirmation pending";
+      $("#book-content").innerHTML = `<div class="availability-result unavailable"><h3>We are checking your booking</h3><p>${escapeHtml(result.message)}</p><button id="check-booking-status" class="button primary" type="button">Check booking status</button></div>`;
+      $("#check-booking-status").addEventListener("click", checkPendingBooking);
+      showNotice("The original booking request is saved. Please check its status before trying again.");
+      return;
+    }
     $("#book-state").textContent = "Booked";
     $("#book-content").insertAdjacentHTML("beforeend", `<div class="success-banner">Delivery booked · reference <strong>${escapeHtml(result.booking.bookingId)}</strong>. ${escapeHtml(result.booking.pickupInstructions)}</div>`);
     $("#complete-state").textContent = "Ready to confirm";
@@ -259,6 +534,33 @@ async function bookDelivery() {
     button.disabled = false;
     $("#book-state").textContent = "Booking failed";
     showNotice(error.message, true);
+  } finally {
+    void refreshAirportBookingSlots();
+    void refreshBookingInsights();
+  }
+}
+
+async function checkPendingBooking() {
+  if (!state.pendingBookingKey) return;
+  const button = $("#check-booking-status");
+  if (button) button.disabled = true;
+  try {
+    const result = await api(`/api/booking-operations/${encodeURIComponent(state.pendingBookingKey)}`);
+    showRequestTrace(result.trace);
+    if (result.status === "CONFIRMED" && result.booking) {
+      state.pendingBookingKey = null;
+      localStorage.removeItem("gatecarry.pendingBookingKey");
+      $("#book-state").textContent = "Booked";
+      $("#book-content").innerHTML = `<div class="success-banner">Delivery booked · reference <strong>${escapeHtml(result.booking.bookingId)}</strong>. ${escapeHtml(result.booking.pickupInstructions)}</div>`;
+      showNotice("Booking confirmed. After the baggage reaches the airport, confirm completion in Step 3.");
+      await loadDeliveries();
+      return;
+    }
+    showNotice("The booking is still being reconciled. Check again shortly.");
+    if (button) button.disabled = false;
+  } catch (error) {
+    showNotice(error.message, true);
+    if (button) button.disabled = false;
   }
 }
 
@@ -293,6 +595,12 @@ async function confirmHandlingComplete(bookingId) {
       body: JSON.stringify({ status: "DELIVERED", note: "Traveler confirmed baggage handling is complete." })
     });
     showRequestTrace(result.trace);
+    if (result.outcome === "UNKNOWN") {
+      button.disabled = false;
+      button.textContent = "Check completion status";
+      showNotice(result.message);
+      return;
+    }
     state.deliveries = state.deliveries.map(item => item.bookingId === bookingId ? result.booking : item);
     renderDeliveries();
     showNotice(`Handling completion confirmed for booking ${bookingId}.`);
@@ -310,12 +618,21 @@ async function initialize() {
     $("#airportCode").innerHTML = state.reference.airports.map(item => `<option value="${escapeHtml(item.code)}">${escapeHtml(item.name)} (${escapeHtml(item.code)})</option>`).join("");
     $("#pickupDate").value = tokyoDate();
     updateTerminals();
+    void refreshAirportBookingSlots();
     await loadDeliveries();
+    if (state.pendingBookingKey) {
+      $("#book-state").textContent = "Confirmation pending";
+      $("#book-content").innerHTML = `<div class="availability-result unavailable"><h3>Booking confirmation needs checking</h3><p>GateCarry saved the original request ID. Check its status before making another booking attempt.</p><button id="check-booking-status" class="button primary" type="button">Check booking status</button></div>`;
+      $("#step-book").classList.remove("is-locked");
+      $("#check-booking-status").addEventListener("click", checkPendingBooking);
+    }
   } catch (error) { showNotice(error.message, true); }
 }
 
 $("#trip-form").addEventListener("submit", checkAvailability);
 $("#airportCode").addEventListener("change", updateTerminals);
+$("#airportCode").addEventListener("change", refreshAirportBookingSlots);
+$("#pickupDate").addEventListener("input", refreshAirportBookingSlots);
 $("#hotelName").addEventListener("change", updateTerminals);
 $("#trip-form").addEventListener("input", () => {
   state.tripDraft = null;
@@ -334,4 +651,14 @@ $("#open-trip-prompt").addEventListener("click", () => { $("#trip-prompt-status"
 $("#close-trip-prompt").addEventListener("click", () => $("#trip-prompt-dialog").close());
 $("#cancel-trip-prompt").addEventListener("click", () => $("#trip-prompt-dialog").close());
 $("#submit-trip-prompt").addEventListener("click", submitTripPrompt);
+function refreshVisibleBookingData() {
+  if (document.hidden) return;
+  void refreshAirportBookingSlots();
+  void refreshBookingInsights();
+}
+
+document.addEventListener("visibilitychange", refreshVisibleBookingData);
+setInterval(refreshVisibleBookingData, 15_000);
+bindBookingTabs();
+void refreshBookingInsights();
 initialize();

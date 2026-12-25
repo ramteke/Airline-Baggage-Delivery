@@ -10,6 +10,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "mcp": "node dist/mcp/server.js",
+    "mcp:http": "node dist/mcp/http-server.js",
     "inspect:mcp": "npx @modelcontextprotocol/inspector node dist/mcp/server.js"
   },
   "dependencies": {

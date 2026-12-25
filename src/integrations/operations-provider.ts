@@ -1,6 +1,7 @@
 import { z } from "zod/v4";
 import { mockOperationalData } from "../domain/availability.js";
-import type { AvailabilityRequest, Booking, Notification, OperationalData } from "../domain/types.js";
+import { listAirportServiceCatalog } from "../domain/database.js";
+import type { AvailabilityRequest, Booking, OperationalData } from "../domain/types.js";
 
 const operationalDataSchema = z.object({
   hotels: z.array(z.object({ id: z.string(), name: z.string(), city: z.string(), timezone: z.string(), serviceAirports: z.record(z.string(), z.array(z.string())) })),
@@ -20,6 +21,15 @@ if (mode === "production") {
   if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(url.hostname))) throw new Error("The operations gateway must use HTTPS (HTTP is allowed only for localhost).");
 }
 
+export class OperationsGatewayError extends Error {
+  constructor(readonly status: number) {
+    super(`Operations gateway returned HTTP ${status}.`);
+    this.name = "OperationsGatewayError";
+  }
+
+  get isBusinessRejection(): boolean { return this.status === 400 || this.status === 422; }
+}
+
 async function gateway<T>(path: string, init: RequestInit = {}, idempotencyKey?: string): Promise<T> {
   if (mode !== "production" || !baseUrl || !bearer) throw new Error("Operations gateway is not configured.");
   const controller = new AbortController();
@@ -30,7 +40,7 @@ async function gateway<T>(path: string, init: RequestInit = {}, idempotencyKey?:
       signal: controller.signal,
       headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json", ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}), ...init.headers }
     });
-    if (!response.ok) throw new Error(`Operations gateway returned HTTP ${response.status}.`);
+    if (!response.ok) throw new OperationsGatewayError(response.status);
     return await response.json() as T;
   } finally { clearTimeout(timer); }
 }
@@ -42,7 +52,17 @@ export async function authorizeTool(toolName: string): Promise<void> {
 }
 
 export async function getOperationalData(): Promise<OperationalData> {
-  if (mode === "mock") return mockOperationalData;
+  if (mode === "mock") {
+    const configuredTerminals = new Map(mockOperationalData.airports.map(airport => [airport.code, airport.terminals]));
+    return {
+      ...mockOperationalData,
+      airports: listAirportServiceCatalog().map(airport => ({
+        code: airport.code,
+        name: airport.name,
+        terminals: configuredTerminals.get(airport.code) ?? []
+      }))
+    };
+  }
   return operationalDataSchema.parse(await gateway<unknown>("/v1/availability-data"));
 }
 
@@ -53,12 +73,9 @@ export async function remoteCreateBooking(idempotencyKey: string, request: Avail
 }
 export async function remoteGetBooking(bookingId: string): Promise<Booking> { return gateway<Booking>(`/v1/bookings/${encodeURIComponent(bookingId)}`); }
 export async function remoteListBookings(): Promise<Booking[]> { return gateway<Booking[]>("/v1/bookings"); }
-export async function remoteUpdateBooking(bookingId: string, status: string): Promise<Booking> {
-  return gateway<Booking>(`/v1/bookings/${encodeURIComponent(bookingId)}/status`, { method: "PATCH", body: JSON.stringify({ status }) });
+export async function remoteUpdateBooking(bookingId: string, status: string, idempotencyKey: string): Promise<Booking> {
+  return gateway<Booking>(`/v1/bookings/${encodeURIComponent(bookingId)}/status`, { method: "PATCH", body: JSON.stringify({ status }) }, idempotencyKey);
 }
-export async function remoteSendNotification(bookingId: string, message: string): Promise<Notification> {
-  return gateway<Notification>("/v1/notifications", { method: "POST", body: JSON.stringify({ bookingId, message }) });
-}
-export async function remoteListNotifications(bookingId?: string): Promise<Notification[]> {
-  return gateway<Notification[]>(`/v1/notifications${bookingId ? `?bookingId=${encodeURIComponent(bookingId)}` : ""}`);
+export async function remoteSendNotification(bookingId: string, message: string, idempotencyKey?: string): Promise<Notification> {
+  return gateway<Notification>("/v1/notifications", { method: "POST", body: JSON.stringify({ bookingId, message }) }, idempotencyKey);
 }

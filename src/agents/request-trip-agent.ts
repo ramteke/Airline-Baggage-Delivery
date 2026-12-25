@@ -1,7 +1,7 @@
-import { hotels } from "../data/mock-data.js";
 import { tokyoNowParts } from "../domain/availability.js";
-import type { AvailabilityRequest, AvailabilityResult, PolicyChunk } from "../domain/types.js";
+import type { AvailabilityRequest, AvailabilityResult, OperationalData, PolicyChunk, PolicySearchResult } from "../domain/types.js";
 import type { GateCarryMcpClient } from "../mcp/client.js";
+import { getOperationalData } from "../integrations/operations-provider.js";
 import { AvailabilityAgent } from "./availability-agent.js";
 import { PolicyRagAgent } from "./policy-rag-agent.js";
 import { extractTrip, TripExtractionSchema, type TripExtraction } from "../providers/model-gateway.js";
@@ -104,17 +104,20 @@ function cleanText(value: string | null | undefined): string | undefined {
   return cleaned && !["null", "unknown", "not provided"].includes(cleaned.toLowerCase()) ? cleaned : undefined;
 }
 
-function resolveHotel(value: string | undefined, message: string): string | undefined {
+function resolveHotel(value: string | undefined, message: string, data: OperationalData): string | undefined {
   const source = `${value ?? ""} ${message}`.toLowerCase();
-  return hotels.find(item => source.includes(item.name.toLowerCase()) || source.includes(item.id.replace("hotel-", "")))?.name;
+  return data.hotels.find(item => source.includes(item.name.toLowerCase()) || source.includes(item.id.replace("hotel-", "")))?.name;
 }
 
-function resolveAirport(value: string | null | undefined, message: string): string | undefined {
+function resolveAirport(value: string | null | undefined, message: string, data: OperationalData): string | undefined {
   const candidate = cleanText(value)?.toUpperCase();
-  if (candidate === "HND" || candidate === "NRT") return candidate;
-  if (/\b(HND|HANEDA|HANIDA)\b/i.test(message)) return "HND";
-  if (/\b(NRT|NARITA)\b/i.test(message)) return "NRT";
-  return undefined;
+  const fromModel = data.airports.find(airport => airport.code === candidate);
+  if (fromModel) return fromModel.code;
+  const normalizedMessage = message.toLowerCase();
+  return data.airports.find(airport => {
+    const code = new RegExp(`\\b${airport.code}\\b`, "i");
+    return code.test(message) || normalizedMessage.includes(airport.name.toLowerCase());
+  })?.code;
 }
 
 function normalizeModelDate(value: string | null | undefined): string | undefined {
@@ -142,6 +145,8 @@ export type RequestOutcome = {
   draft?: TripDraft;
   availability?: AvailabilityResult;
   policies: PolicyChunk[];
+  policyEvidenceStatus?: PolicySearchResult["status"];
+  policyAnswer?: Awaited<ReturnType<PolicyRagAgent["explain"]>>;
   response: string;
 };
 
@@ -155,9 +160,11 @@ export class RequestTripAgent {
 
   async handle(message: string, previousDraft: TripDraft = {}, trace?: ExecutionTrace): Promise<RequestOutcome> {
     trace?.add({ handler: "GateCarry UI / HTTP API", action: "Submit chat event", input: { message, previousDraft }, output: "Validated chat request accepted.", forwardedTo: "Request & Trip Agent", forwardedInput: { message, previousDraft } });
+    trace?.add({ handler: "Request & Trip Agent", action: "Load canonical operational facts", input: { source: "selected operations provider" }, output: "Loading the current airport, hotel, and route catalog.", forwardedTo: "Operations Provider", forwardedInput: { operation: "getOperationalData" } });
+    const operationalData = await getOperationalData();
     let extracted: TripExtraction;
     let modelNotice: string | undefined;
-    try { extracted = await extractTrip(message, trace); }
+    try { extracted = await extractTrip(message, operationalData, trace); }
     catch (error) {
       const modelError = error instanceof Error ? error.message : "Model unavailable";
       trace?.add({ handler: "Selected Model Provider", action: "Return inference failure", status: "failed", input: { currentMessage: message }, output: { error: modelError }, forwardedTo: "Request & Trip Agent local fallback", forwardedInput: { modelExtraction: "empty structured fields; parse locally" } });
@@ -165,9 +172,9 @@ export class RequestTripAgent {
       modelNotice = "The selected model is unavailable; I used local trip parsing. Check Settings to reconnect for model-based interpretation.";
       trace?.add({ handler: "Request & Trip Agent", action: "Use local parser fallback", input: { modelError, message }, output: { extraction: "No model fields; deterministic parser will fill recognized facts." }, forwardedTo: "Request & Trip Agent field merge", forwardedInput: { modelExtraction: extracted } });
     }
-    const hotelName = resolveHotel(cleanText(extracted.hotelName), message) ?? previousDraft.hotelName;
-    const hotel = hotels.find(item => item.name.toLowerCase() === hotelName?.toLowerCase());
-    const airportCode = resolveAirport(extracted.airportCode, message) ?? previousDraft.airportCode;
+    const hotelName = resolveHotel(cleanText(extracted.hotelName), message, operationalData) ?? previousDraft.hotelName;
+    const hotel = operationalData.hotels.find(item => item.name.toLowerCase() === hotelName?.toLowerCase());
+    const airportCode = resolveAirport(extracted.airportCode, message, operationalData) ?? previousDraft.airportCode;
     const terminal = cleanText(extracted.terminal)?.match(/\d+/)?.[0] ?? message.match(/\bterminal\s*(\d+)\b/i)?.[1] ?? previousDraft.terminal;
     const bagCount = (extracted.bagCount && extracted.bagCount > 0 ? extracted.bagCount : undefined) ?? parseCount(message) ?? previousDraft.bagCount;
     const pickupDate = normalizeModelDate(extracted.pickupDate) ?? parseDate(message) ?? previousDraft.pickupDate;
@@ -187,15 +194,15 @@ export class RequestTripAgent {
     if (!flightTime) missing.push("flight departure time");
     if (!bagCount) missing.push("number of bags");
     if (!totalWeightKg) missing.push("total baggage weight");
-    const policyQuestion = /\b(policy|weight limit|size limit|restricted|fragile|cut.?off|cancel|refund|label|valuables?|jewelry|perishable|animal|flight buffer|pickup instructions)\b/i.test(message);
-    if (missing.length && policyQuestion) {
-      trace?.add({ handler: "Request & Trip Agent", action: "Route policy question to local retrieval", input: { userMessage: message, draft }, output: { query: message, limit: 3 }, forwardedTo: "Policy & RAG Agent", forwardedInput: { query: message, limit: 3 } });
-      const policies = await this.policyAgent.retrieve(message, 3, trace);
-      const response = policies.length
-        ? `Policy reference: ${policies.map(item => `${item.section}: ${item.text}`).join("\n\n")}`
-        : "I could not find a supporting passage in the local policy documents for that question.";
-      trace?.add({ handler: "Request & Trip Agent", action: "Answer policy question from retrieved passages", input: { question: message, citations: policies.map(({ source, section }) => ({ source, section })) }, output: response, forwardedTo: "GateCarry UI", forwardedInput: { response, policies } });
-      return { needsInformation: false, policyOnly: true, missing: [], question: null, modelNotice, draft, policies, response };
+    const policyQuestion = /\b(policy|weight limit|size limit|restricted|fragile|cut.?off|cancel|refund|label|valuables?|jewel(?:ry|lery)|perishable|animal|flight buffer|pickup instructions|pack(?:ing)?|carry|permitted|allowed)\b/i.test(message);
+    if (policyQuestion && (missing.length || /\?|\b(?:what|why|how|can i|may i|am i)\b/i.test(message))) {
+      const scope = { airportCode: draft.airportCode, asOfDate: draft.pickupDate ?? parseDate(message) ?? tokyoNowParts().date };
+      trace?.add({ handler: "Request & Trip Agent", action: "Route policy question to scoped retrieval", input: { userMessage: message, draft }, output: { query: message, limit: 3, ...scope }, forwardedTo: "Policy & RAG Agent", forwardedInput: { query: message, limit: 3, ...scope } });
+      const result = await this.policyAgent.retrieve(message, 3, trace, scope);
+      const policyAnswer = await this.policyAgent.explain(message, result, trace);
+      const response = policyAnswer.response;
+      trace?.add({ handler: "Request & Trip Agent", action: "Return evidence-qualified policy result", input: { question: message, status: result.status, citations: result.passages.map(({ source, section, policyVersion, effectiveDate }) => ({ source, section, policyVersion, effectiveDate })) }, output: response, forwardedTo: "GateCarry UI", forwardedInput: { response, policies: result.passages } });
+      return { needsInformation: false, policyOnly: true, missing: [], question: null, modelNotice, draft, policies: result.passages, policyEvidenceStatus: result.status, policyAnswer, response };
     }
     if (missing.length) {
       const timeContext = [
@@ -223,11 +230,11 @@ export class RequestTripAgent {
       ? "hotel airport terminal pickup window baggage weight delivery flight safety buffer"
       : `${availability.reasonCode} ${availability.explanation} hotel courier same-day cut-off baggage eligibility`;
     trace?.add({ handler: "Request & Trip Agent", action: "Build policy query from availability result", input: { availability }, output: { query: policyQuery, limit: 3 }, forwardedTo: "Policy & RAG Agent", forwardedInput: { query: policyQuery, limit: 3 } });
-    const policies = await this.policyAgent.retrieve(policyQuery, 3, trace);
+    const policyResult = await this.policyAgent.retrieve(policyQuery, 3, trace, { airportCode: request.airportCode, asOfDate: request.pickupDate });
     const response = availability.available
       ? `Same-day delivery is available. Pickup: ${new Date(availability.pickupWindow!.start).toLocaleTimeString("en-US", { timeZone: "Asia/Tokyo", hour: "numeric", minute: "2-digit" })}–${new Date(availability.pickupWindow!.end).toLocaleTimeString("en-US", { timeZone: "Asia/Tokyo", hour: "numeric", minute: "2-digit" })} Japan time. Estimated airport arrival: ${new Date(availability.estimatedArrival!).toLocaleTimeString("en-US", { timeZone: "Asia/Tokyo", hour: "numeric", minute: "2-digit" })}. ${request.bagCount} bags, ${request.totalWeightKg} kg total. This is an availability result only; confirm the quote before booking.`
       : `Same-day delivery is not available (${availability.reasonCode}). ${availability.explanation}`;
-    trace?.add({ handler: "Request & Trip Agent", action: "Compose decision and cited explanation", input: { request, availability, policySources: policies.map(({ source, section }) => ({ source, section })) }, output: response, forwardedTo: "GateCarry UI", forwardedInput: { response, availability, policies } });
-    return { needsInformation: false, policyOnly: false, missing: [], question: null, modelNotice, request, availability, policies, response };
+    trace?.add({ handler: "Request & Trip Agent", action: "Compose deterministic decision with policy evidence status", input: { request, availability, policyEvidenceStatus: policyResult.status, policySources: policyResult.passages.map(({ source, section }) => ({ source, section })) }, output: response, forwardedTo: "GateCarry UI", forwardedInput: { response, availability, policyResult } });
+    return { needsInformation: false, policyOnly: false, missing: [], question: null, modelNotice, request, availability, policies: policyResult.passages, policyEvidenceStatus: policyResult.status, response };
   }
 }
